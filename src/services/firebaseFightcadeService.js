@@ -200,7 +200,8 @@ class FirebaseFightcadeService {
       const isLocal = window.location.hostname === 'localhost' || window.location.hostname === '127.0.0.1';
       const cfEdgeUrl = 'wss://csw-arcade-signaling.clausephwandji044.workers.dev/ws/netplay';
       const vpsUrl = `${wsProto}//${window.location.host}/ws/netplay`;
-      let wsUrl = envWs || (isLocal ? vpsUrl : (this._useVpsWsFallback ? vpsUrl : cfEdgeUrl));
+      // VPS en priorité (1 seul saut, même serveur pour les deux joueurs) ; Cloudflare Edge en secours
+      let wsUrl = envWs || (isLocal ? vpsUrl : (this._useVpsWsFallback === false ? cfEdgeUrl : vpsUrl));
       let openedThisAttempt = false;
       this.ws = new WebSocket(wsUrl);
 
@@ -253,7 +254,7 @@ class FirebaseFightcadeService {
         }
         // Si Cloudflare Edge n'a pas pu ouvrir, basculer automatiquement sur le VPS au prochain essai (et vice versa)
         if (!openedThisAttempt && !envWs && !isLocal) {
-          this._useVpsWsFallback = !this._useVpsWsFallback;
+          this._useVpsWsFallback = this._useVpsWsFallback === false;
         }
         const delay = this.wsReconnectDelay || 600;
         this.wsReconnectDelay = Math.min(4000, Math.round(delay * 1.5));

@@ -290,9 +290,17 @@ export class RollbackP2PEngine {
     }).catch(() => {});
   }
 
-  _recordRttSample(rawRttMs) {
+  _recordRttSample(rawRttMs, src = 'dc') {
     // Ignorer les pics de file d'attente pendant l'envoi du savestate Frame 0 (évite un faux ping de 1200 ms sur 4G)
     if (this.isSendingFrame0 && rawRttMs > 400) return;
+    // Meilleur des deux chemins (DataChannel/TURN vs WebSocket VPS) : les inputs partent sur les deux, le premier arrivé gagne
+    const nowTs = performance.now();
+    if (!this._pathRtt) this._pathRtt = {};
+    this._pathRtt[src] = { v: rawRttMs, at: nowTs };
+    for (const k of Object.keys(this._pathRtt)) {
+      const e = this._pathRtt[k];
+      if (nowTs - e.at < 3500 && e.v < rawRttMs) rawRttMs = e.v;
+    }
     // Un PONG en retard à cause d'un thread JS saturé (émulateur) n'est PAS de la latence réseau :
     // on le borne avec le RTT ICE réel mesuré par la pile réseau native (STUN consent), hors boucle JS.
     const iceRtt = Number(this.stats.iceRttMs || 0);
@@ -932,8 +940,12 @@ export class RollbackP2PEngine {
       }
     }
 
-    // Repli WebSocket VPS uniquement si aucun DataChannel P2P/TURN n'est ouvert
-    if (!sentP2P && this.onRelayButtonFallback) {
+    // Course à deux chemins : si le DataChannel passe par un relais TURN (pas de P2P direct), on double les inputs
+    // sur le WebSocket VPS (1 seul saut, ping plancher). Le récepteur garde le premier paquet arrivé (dédoublonnage par frame).
+    const viaRelayPath = this.icePathState && this.icePathState !== 'p2p-direct';
+    const isInputPacket = magic === 0x5a || magic === 0x5d;
+    // Repli WebSocket VPS si aucun DataChannel P2P/TURN n'est ouvert, ou en doublon pour la course VPS/TURN
+    if ((!sentP2P || (viaRelayPath && isInputPacket)) && this.onRelayButtonFallback) {
       let binStr = '';
       for (let i = 0; i < bytes.length; i++) {
         binStr += String.fromCharCode(bytes[i]);
@@ -1052,9 +1064,12 @@ export class RollbackP2PEngine {
       return;
     }
     if (data.syncType === 'PONG' && typeof data.t === 'number') {
+      const wsRtt = performance.now() - data.t;
       if (this.udpChannel?.readyState !== 'open') {
         this.stats.p2pState = 'edge-relay';
-        this._recordRttSample(performance.now() - data.t);
+        this._recordRttSample(wsRtt, 'ws');
+      } else if (this.icePathState && this.icePathState !== 'p2p-direct') {
+        this._recordRttSample(wsRtt, 'ws');
       }
       return;
     }
@@ -1173,6 +1188,10 @@ export class RollbackP2PEngine {
         } catch {
           /* noop */
         }
+      }
+      // Sonde VPS en parallèle quand le DataChannel est sur un relais TURN (pour choisir le meilleur chemin)
+      if (this.udpChannel?.readyState === 'open' && this.icePathState && this.icePathState !== 'p2p-direct' && this.onRelayButtonFallback) {
+        try { this.onRelayButtonFallback({ syncType: 'PING', t: performance.now() }); } catch {}
       }
     }, 1000);
   }

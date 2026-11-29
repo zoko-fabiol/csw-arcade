@@ -3535,7 +3535,10 @@ export function setupNetplayHub(server) {
             }
             const sockets = connectedUsers.get(targetUid);
             if (sockets) {
+              // Passthrough intégral (syncGen, forceRelay, isHost, etc.) : ne jamais filtrer les champs GGPO/sync
+              const { targetUid: _t, type: _ty, ...passthrough } = data;
               const msg = JSON.stringify({
+                ...passthrough,
                 type: 'REMOTE_BTN_RELAY',
                 buttonIdx,
                 pressed,
