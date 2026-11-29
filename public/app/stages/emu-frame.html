@@ -271,24 +271,44 @@
       return bytes;
     }
 
-    async function applyLoadStateBase64(b64, syncFrame = 0, isNetplaySync = false) {
+    const _nativeGetGamepads =
+      typeof navigator !== 'undefined' && typeof navigator.getGamepads === 'function'
+        ? navigator.getGamepads.bind(navigator)
+        : null;
+
+    function isolateNativeGamepadForNetplay() {
+      if (!isNetplaySession || !_nativeGetGamepads || window.__cswGamepadIsolated) return;
+      window.__cswGamepadIsolated = true;
+      try {
+        // Empêche EmulatorJS de lire la manette en direct sur le Port 0 (cause de desync immédiat en 2P) :
+        // seul startNetplayGamepadLoop() lit _nativeGetGamepads() et passe par CswGgpoEngine.
+        navigator.getGamepads = () => [];
+      } catch {}
+    }
+
+    async function applyLoadStateBase64(b64, syncFrame = 0, isNetplaySync = false, syncGen = 0) {
       if (!b64) return false;
       const gm = window.EJS_emulator?.gameManager;
       if (!emuGameStarted || !gm?.loadState) {
-        pendingLoadState = { b64, syncFrame: Number(syncFrame || 0), isNetplaySync: Boolean(isNetplaySync) };
+        pendingLoadState = {
+          b64,
+          syncFrame: Number(syncFrame || 0),
+          isNetplaySync: Boolean(isNetplaySync),
+          syncGen: Number(syncGen || 0),
+        };
         return false;
       }
       try {
         const bytes = await decodeStateBase64ToBytes(b64);
         if (isNetplaySession && isNetplaySync && window.__cswGgpoEngine?.hookAttached) {
-          window.__cswGgpoEngine.queueRemoteSyncState(bytes, Number(syncFrame || 0));
+          window.__cswGgpoEngine.queueRemoteSyncState(bytes, Number(syncFrame || 0), Number(syncGen || 0));
           pendingLoadState = null;
           return true;
         }
         gm.loadState(bytes);
         pendingLoadState = null;
         if (isNetplaySession && isNetplaySync && window.__cswGgpoEngine) {
-          window.__cswGgpoEngine.onRemoteSyncStateLoaded(Number(syncFrame || 0));
+          window.__cswGgpoEngine.onRemoteSyncStateLoaded(Number(syncFrame || 0), Number(syncGen || 0));
         }
         return true;
       } catch (err) {
@@ -303,13 +323,19 @@
 
     function startNetplayGamepadLoop() {
       if (!isNetplaySession || netplayPlayerIndex === 2 || netplayGamepadRafId) return;
-      const hasConnectedGamepad = () => {
+      isolateNativeGamepadForNetplay();
+      const readPads = () => {
         try {
-          const pads = navigator.getGamepads ? navigator.getGamepads() : [];
-          for (let i = 0; i < pads.length; i++) {
-            if (pads[i] && pads[i].connected) return true;
-          }
-        } catch {}
+          return _nativeGetGamepads ? _nativeGetGamepads() : [];
+        } catch {
+          return [];
+        }
+      };
+      const hasConnectedGamepad = () => {
+        const pads = readPads();
+        for (let i = 0; i < pads.length; i++) {
+          if (pads[i] && pads[i].connected) return true;
+        }
         return false;
       };
       const poll = () => {
@@ -318,7 +344,7 @@
           return;
         }
         try {
-          const pads = navigator.getGamepads ? navigator.getGamepads() : [];
+          const pads = readPads();
           const gp = pads && (pads[0] || pads[1] || pads[2] || pads[3]);
           if (gp && gp.connected) {
             const b = gp.buttons || [];
@@ -922,13 +948,16 @@
         this.BUFFER_SIZE = 128;
         this.BUFFER_MASK = 127;
         this.MAX_ROLLBACK = 10; // 10 frames (166 ms) : fluide en WASM sans jamais geler le thread principal
-        this.INPUT_DELAY = 2; // Calibré automatiquement selon le ping réel (1 à 4 frames) sauf réglage manuel
+        this.INPUT_DELAY = 1; // Courbe Fightcade 2 (0f < 30ms, 1f < 65ms, 2f < 115ms, 3f < 170ms, 4f > 170ms) verrouillée avant Frame 0
         this.manualInputDelay = false;
         this.FRAME_TIME_MS = 1000 / 60;
 
         this.currentFrame = 0;
+        this.syncGen = 0; // Jeton de génération (1..255) : rejette instantanément tout vieux paquet d'avant un resync !
         this.remoteFrameAdvancement = 0;
         this.lastConfirmedRemoteFrame = -1;
+        this.contiguousConfirmedRemoteFrame = -1;
+        this.lastScheduledLocalFrame = -1;
         this.lastConfirmedRemoteMask = 0;
         this.seq = 0;
         this.smoothedLocalAdv = 0;
@@ -1023,6 +1052,8 @@
         this.stats = {
           fps: 60,
           avgFrameMs: 0,
+          smoothedRift: 0,
+          rollbackMode: 'AUTO',
           currentFrame: 0,
           totalRollbacks: 0,
           lastRollbackDistance: 0,
@@ -1078,11 +1109,12 @@
         } catch {}
       }
 
-      queueRemoteSyncState(bytes, syncFrame = 0) {
+      queueRemoteSyncState(bytes, syncFrame = 0, syncGen = 0) {
         if (!bytes) return;
         this.pendingSyncLoad = {
           bytes: bytes instanceof Uint8Array ? bytes : new Uint8Array(bytes),
           syncFrame: Math.max(0, Number(syncFrame) || 0),
+          syncGen: Number(syncGen || 0) & 0xff,
         };
       }
 
@@ -1108,11 +1140,15 @@
         else this.lastConfirmedRemoteMask &= ~(1 << buttonId);
       }
 
-      resetAtFrame(syncFrame = 0) {
+      resetAtFrame(syncFrame = 0, syncGen = null) {
         const cleanFrame = Math.max(0, Number(syncFrame) || 0);
+        if (syncGen !== null && syncGen !== undefined) {
+          this.syncGen = Number(syncGen) & 0xff;
+        }
         this.currentFrame = cleanFrame;
         this.remoteFrameAdvancement = cleanFrame;
         this.lastConfirmedRemoteFrame = cleanFrame - 1;
+        this.contiguousConfirmedRemoteFrame = cleanFrame - 1;
         this.lastConfirmedRemoteMask = 0;
 
         this.localLiveMask = 0;
@@ -1129,7 +1165,9 @@
         this.savestateFrames.fill(-1);
         this.localChecksumFrames.fill(-1);
 
-        for (let f = Math.max(0, cleanFrame - 4); f <= cleanFrame + this.INPUT_DELAY; f++) {
+        // Pré-remplir uniquement les frames déjà passées (< cleanFrame) en remoteConfirmed,
+        // et uniquement le tampon de délai local [cleanFrame .. cleanFrame + INPUT_DELAY - 1] (JAMAIS remoteConfirmed futur !)
+        for (let f = Math.max(0, cleanFrame - 4); f < cleanFrame; f++) {
           const idx = f & this.BUFFER_MASK;
           this.localInputs[idx] = 0;
           this.localFrameNums[idx] = f;
@@ -1137,7 +1175,13 @@
           this.remoteConfirmed[idx] = 1;
           this.remoteFrameNums[idx] = f;
         }
-        this.lastConfirmedRemoteFrame = cleanFrame;
+        for (let f = cleanFrame; f < cleanFrame + this.INPUT_DELAY; f++) {
+          const idx = f & this.BUFFER_MASK;
+          this.localInputs[idx] = 0;
+          this.localFrameNums[idx] = f;
+        }
+        this.lastScheduledLocalFrame = cleanFrame + this.INPUT_DELAY - 1;
+        this.lastSentChecksumFrame = cleanFrame;
         this.confirmedWatermark = cleanFrame - 1;
         this.lastSpectatorStreamedFrame = cleanFrame - 1;
         this.spectatorFrameBuffer = [];
@@ -1265,27 +1309,24 @@
             this.module.HEAPU8.set(payload, this._rbPtr);
             const ok = this._unserFn(this._rbPtr, this._rbPayloadLen);
             if (ok) {
+              this.stats.rollbackMode = 'DIRECT';
               this.forceApplyAllInputs = true;
               return true;
             }
           }
         }
 
+        // Ne JAMAIS appeler originalMainLoopFunc() ici (+1 frame fantôme -> desync permanent !)
+        this.stats.rollbackMode = 'LEGACY';
         if (!this.gm) return false;
         if (this.gm.FS && this.gm.functions?.loadState) {
           this.gm.FS.writeFile('/csw_rb.state', bytes);
           this.gm.functions.loadState('csw_rb.state', 0);
-          if (this.originalMainLoopFunc && !this.isWasmAsyncifyBusy()) {
-            this.originalMainLoopFunc();
-          }
           this.forceApplyAllInputs = true;
           return true;
         }
         if (typeof this.gm.loadState === 'function') {
           this.gm.loadState(bytes);
-          if (this.originalMainLoopFunc && !this.isWasmAsyncifyBusy()) {
-            this.originalMainLoopFunc();
-          }
           this.forceApplyAllInputs = true;
           return true;
         }
@@ -1368,11 +1409,13 @@
 
       autoCalibrateDelayFromPing(pingMs) {
         this.peerPingMs = Math.max(1, Number(pingMs) || 30);
-        if (this.manualInputDelay || this.currentFrame > 15) return;
+        // Courbe Fightcade 2 : verrouillée AVANT Frame 0 (jamais de mutation en plein match)
+        if (this.manualInputDelay || this.currentFrame > 0) return;
         const suggested =
-          this.peerPingMs <= 35 ? 1 :
-          this.peerPingMs <= 75 ? 2 :
-          this.peerPingMs <= 120 ? 3 : 4;
+          this.peerPingMs <= 28 ? 0 :
+          this.peerPingMs <= 65 ? 1 :
+          this.peerPingMs <= 115 ? 2 :
+          this.peerPingMs <= 170 ? 3 : 4;
         this.INPUT_DELAY = suggested;
       }
 
@@ -1450,8 +1493,8 @@
 
       send0x5APacket(targetFrame) {
         this.seq = (this.seq + 1) & 0xffff;
-        // 33 octets : 12 frames de redondance (200 ms anti-perte Wi-Fi/4G) + localAdv + localInputDelay
-        const buf = new ArrayBuffer(33);
+        // 34 octets : 12 frames de redondance (200 ms) + localAdv + localInputDelay + syncGen (anti-paquets périmés)
+        const buf = new ArrayBuffer(34);
         const view = new DataView(buf);
         view.setUint8(0, 0x5a);
         view.setUint16(1, this.seq, false);
@@ -1462,28 +1505,33 @@
         const localAdv = Math.max(-64, Math.min(64, Math.round(this.currentFrame - this.remoteFrameAdvancement)));
         view.setInt8(31, localAdv);
         view.setUint8(32, this.INPUT_DELAY & 0x0f);
+        view.setUint8(33, this.syncGen & 0xff);
 
         sendDirectGgpoBuffer(buf);
       }
 
-      send0x5BAckPacket(syncFrame = 0) {
+      send0x5BAckPacket(syncFrame = 0, syncGen = this.syncGen) {
         const clean = Math.max(0, Number(syncFrame) || 0);
-        const buf = new ArrayBuffer(5);
+        const gen = Number(syncGen || 0) & 0xff;
+        const buf = new ArrayBuffer(6);
         const view = new DataView(buf);
         view.setUint8(0, 0x5b);
         view.setUint32(1, clean, false);
+        view.setUint8(5, gen);
         sendDirectGgpoBuffer(buf);
-        notifyParent('NETPLAY_FRAME0_ACK', { syncFrame: clean });
+        notifyParent('NETPLAY_FRAME0_ACK', { syncFrame: clean, syncGen: gen });
       }
 
-      send0x5CGOPacket(syncFrame = 0) {
+      send0x5CGOPacket(syncFrame = 0, syncGen = this.syncGen) {
         const clean = Math.max(0, Number(syncFrame) || 0);
-        const buf = new ArrayBuffer(5);
+        const gen = Number(syncGen || 0) & 0xff;
+        const buf = new ArrayBuffer(6);
         const view = new DataView(buf);
         view.setUint8(0, 0x5c);
         view.setUint32(1, clean, false);
+        view.setUint8(5, gen);
         sendDirectGgpoBuffer(buf);
-        notifyParent('NETPLAY_FRAME0_GO', { syncFrame: clean });
+        notifyParent('NETPLAY_FRAME0_GO', { syncFrame: clean, syncGen: gen });
       }
 
       computeRamChecksum(frame) {
@@ -1546,17 +1594,18 @@
 
       sendChecksumPacket(frame, checksumInt) {
         if (!checksumInt) return;
-        const buf = new ArrayBuffer(9);
+        const buf = new ArrayBuffer(10);
         const view = new DataView(buf);
         view.setUint8(0, 0xcb);
         view.setUint32(1, frame, false);
         view.setUint32(5, checksumInt >>> 0, false);
+        view.setUint8(9, this.syncGen & 0xff);
         sendDirectGgpoBuffer(buf);
       }
 
       requestDesyncRecovery(frame) {
         const now = performance.now();
-        if (now - this.lastDesyncRequestMs < 12000) return;
+        if (now - this.lastDesyncRequestMs < 5000) return;
         this.lastDesyncRequestMs = now;
         this.stats.syncStatus = 'RESYNC...';
         const buf = new ArrayBuffer(5);
@@ -1569,20 +1618,20 @@
       verifyPendingChecksums() {
         if (!this.autoHealEnabled || netplayPlayerIndex === 0 || this.pendingHostChecksums.size === 0) return;
         for (const [f, hostHash] of this.pendingHostChecksums.entries()) {
-          if (f < this.currentFrame - 90) {
+          if (f < this.currentFrame - 120) {
             this.pendingHostChecksums.delete(f);
             continue;
           }
-          // Ne vérifier que lorsque tous les inputs jusqu'à la frame f sont confirmés et rembobinés
-          if (this.currentFrame > f && this.lastConfirmedRemoteFrame >= f) {
+          // Ne vérifier que lorsque tous les inputs jusqu'à la frame f sont confirmés contiguëment et rembobinés
+          if (this.currentFrame > f && this.contiguousConfirmedRemoteFrame >= f) {
             const slot = f & this.BUFFER_MASK;
             if (this.localChecksumFrames[slot] === f) {
               const localHash = this.localChecksums[slot];
               this.pendingHostChecksums.delete(f);
               if (localHash && hostHash && localHash !== hostHash) {
                 this.desyncStreak += 1;
-                // Exiger 8 intervalles consécutifs (4 secondes de divergence réelle) pour ne jamais déclencher de faux resyncs sur un micro-rollback
-                if (this.desyncStreak >= 8) {
+                // Auto-guérison éclair en 2 secondes (2 checksums consécutifs à 60f) au lieu de 16s !
+                if (this.desyncStreak >= 2) {
                   this.desyncStreak = 0;
                   this.requestDesyncRecovery(f);
                 }
@@ -1648,9 +1697,14 @@
           this.forceApplyAllInputs = false;
 
           const syncFrame = slot === 'frame0' ? 0 : this.currentFrame;
+          const nextGen = ((this.syncGen + 1) & 0xff) || 1;
           const state = this.gm.getState();
           if (!state) return false;
           const bytes = state instanceof Uint8Array ? state : new Uint8Array(state);
+
+          // SELF-UNSERIALIZE HÔTE (modèle Fightcade 2 / RetroArch Netplay) :
+          // Aligne 100 % des caches internes/RNG/DSP de l'Hôte exactement sur l'état que va charger l'Invité !
+          this.applyStateBytesSync(bytes);
 
           if (this.hostReadyTimer) {
             clearInterval(this.hostReadyTimer);
@@ -1658,7 +1712,7 @@
           }
           this.hostSetupCompleted = true;
           this.hostWaitingForGuestEmu = false;
-          this.resetAtFrame(syncFrame);
+          this.resetAtFrame(syncFrame, nextGen);
           this.waitingForFrame0Ack = true;
           this.waitingForFrame0AckSinceMs = performance.now();
           this.setSyncWaitMute(true);
@@ -1668,9 +1722,10 @@
               stateBase64: encodedState,
               slot,
               syncFrame,
+              syncGen: nextGen,
             });
             console.log(
-              `[CSW GGPO] État ${slot} verrouillé à la Frame ${syncFrame} (${bytes.length} -> ${encodedState.length} chars). En attente ACK P2...`
+              `[CSW GGPO] État ${slot} verrouillé à la Frame ${syncFrame} (gen=${nextGen}, ${bytes.length} -> ${encodedState.length} chars). En attente ACK P2...`
             );
           });
           return true;
@@ -1680,7 +1735,7 @@
         }
       }
 
-      onRemoteSyncStateLoaded(syncFrame = 0) {
+      onRemoteSyncStateLoaded(syncFrame = 0, syncGen = 0) {
         if (netplayPlayerIndex === 2) {
           this.onSpectatorSyncLoaded(syncFrame);
           return;
@@ -1695,50 +1750,40 @@
           this.gm?.functions?.setKeyboardEnabled?.(0);
         } catch {}
         this.waitingForFrame0 = false;
-        this.resetAtFrame(syncFrame);
-        this.send0x5BAckPacket(syncFrame);
-        if (syncFrame === 0) {
-          this.waitingForGoAck = true;
-          this.waitingForGoAckSinceMs = performance.now();
-          this.setSyncWaitMute(true);
-          console.log(`[CSW GGPO] Frame 0 chargée ! ACK envoyé, attente top départ simultané (0x5C)…`);
-        } else {
-          this.waitingForGoAck = false;
-          this.setSyncWaitMute(false);
-          notifyParent('NETPLAY_SYNC_COMPLETE', { syncFrame });
-          console.log(`[CSW GGPO] Resync chargée à la Frame ${syncFrame} !`);
-        }
+        this.resetAtFrame(syncFrame, syncGen);
+        this.send0x5BAckPacket(syncFrame, this.syncGen);
+        // Utiliser le top départ simultané (0x5C GO + halfRttMs) AUSSI BIEN sur Frame 0 que sur Resync -> 0 joueur en arrière !
+        this.waitingForGoAck = true;
+        this.waitingForGoAckSinceMs = performance.now();
+        this.setSyncWaitMute(true);
+        console.log(`[CSW GGPO] Sync Frame ${syncFrame} (gen=${this.syncGen}) chargée ! ACK envoyé, attente GO (0x5C)…`);
       }
 
-      onFrame0AckReceived(syncFrame = 0) {
-        if (this.waitingForFrame0Ack) {
-          this.waitingForFrame0Ack = false;
-          const cleanFrame = Math.max(0, Number(syncFrame) || 0);
-          this.send0x5CGOPacket(cleanFrame);
-          if (cleanFrame === 0) {
-            const halfRttMs = Math.min(60, Math.max(8, Math.round((this.peerPingMs || 30) / 2)));
-            this.hostGoPendingFrame = cleanFrame;
-            this.hostGoDelayUntilMs = performance.now() + halfRttMs;
-            console.log(`[CSW GGPO] ACK P2 reçu ! Départ simultané dans ${halfRttMs}ms…`);
-          } else {
-            this.hostGoDelayUntilMs = 0;
-            this.accumulatorMs = 0;
-            this.lastTickMs = performance.now();
-            this.setSyncWaitMute(false);
-            notifyParent('NETPLAY_SYNC_COMPLETE', { syncFrame: cleanFrame });
-          }
+      onFrame0AckReceived(syncFrame = 0, syncGen = null) {
+        if (!this.waitingForFrame0Ack) return;
+        if (syncGen !== null && syncGen !== undefined && this.syncGen > 0 && (Number(syncGen) & 0xff) !== this.syncGen) {
+          return; // Ignorer tout ACK périmé d'une ancienne génération
         }
+        this.waitingForFrame0Ack = false;
+        const cleanFrame = Math.max(0, Number(syncFrame) || 0);
+        this.send0x5CGOPacket(cleanFrame, this.syncGen);
+        const halfRttMs = Math.min(90, Math.max(4, Math.round((this.peerPingMs || 24) / 2)));
+        this.hostGoPendingFrame = cleanFrame;
+        this.hostGoDelayUntilMs = performance.now() + halfRttMs;
+        console.log(`[CSW GGPO] ACK P2 reçu (Frame ${cleanFrame}, gen=${this.syncGen}) ! Départ simultané dans ${halfRttMs}ms…`);
       }
 
-      onFrame0GoReceived(syncFrame = 0) {
-        if (this.waitingForGoAck) {
-          this.waitingForGoAck = false;
-          this.accumulatorMs = 0;
-          this.lastTickMs = performance.now();
-          this.setSyncWaitMute(false);
-          notifyParent('NETPLAY_SYNC_COMPLETE', { syncFrame: Number(syncFrame || 0) });
-          console.log(`[CSW GGPO] Signal GO (0x5C) reçu ! Départ simultané 60.00 FPS.`);
+      onFrame0GoReceived(syncFrame = 0, syncGen = null) {
+        if (!this.waitingForGoAck) return;
+        if (syncGen !== null && syncGen !== undefined && this.syncGen > 0 && (Number(syncGen) & 0xff) !== this.syncGen) {
+          return;
         }
+        this.waitingForGoAck = false;
+        this.accumulatorMs = 0;
+        this.lastTickMs = performance.now();
+        this.setSyncWaitMute(false);
+        notifyParent('NETPLAY_SYNC_COMPLETE', { syncFrame: Number(syncFrame || 0) });
+        console.log(`[CSW GGPO] Signal GO (0x5C, gen=${this.syncGen}) reçu ! Départ simultané 60.00 FPS.`);
       }
 
       handleIncomingBinary(buffer) {
@@ -1756,13 +1801,15 @@
 
         if (magic === 0x5b && view.byteLength >= 5) {
           const ackFrame = view.getUint32(1, false);
-          this.onFrame0AckReceived(ackFrame);
+          const ackGen = view.byteLength >= 6 ? view.getUint8(5) : null;
+          this.onFrame0AckReceived(ackFrame, ackGen);
           return;
         }
 
         if (magic === 0x5c && view.byteLength >= 5) {
           const goFrame = view.getUint32(1, false);
-          this.onFrame0GoReceived(goFrame);
+          const goGen = view.byteLength >= 6 ? view.getUint8(5) : null;
+          this.onFrame0GoReceived(goFrame, goGen);
           return;
         }
 
@@ -1775,6 +1822,8 @@
 
         if (magic === 0xcb && view.byteLength >= 9) {
           if (netplayPlayerIndex === 1 && !this.waitingForFrame0) {
+            const pktGen = view.byteLength >= 10 ? view.getUint8(9) : null;
+            if (pktGen !== null && this.syncGen > 0 && pktGen !== this.syncGen) return;
             const f = view.getUint32(1, false);
             const checksum = view.getUint32(5, false);
             this.pendingHostChecksums.set(f, checksum);
@@ -1788,6 +1837,11 @@
         }
 
         if (magic === 0x5a && view.byteLength >= 15) {
+          const pktGen = view.byteLength >= 34 ? view.getUint8(33) : null;
+          // REJET STRICT des paquets 0x5A d'une ancienne génération : empêche définitivement un vieux paquet de débloquer l'Hôte avant P2 !
+          if (pktGen !== null && this.syncGen > 0 && pktGen !== this.syncGen) {
+            return;
+          }
           const targetFrame = view.getUint32(3, false);
           const count = view.byteLength >= 31 ? 12 : (view.byteLength >= 23 ? 8 : 4);
           const inputs = [];
@@ -1808,9 +1862,9 @@
           this.hasRemotePeer = true;
           this.lastRemotePacketMs = performance.now();
           if (this.waitingForGoAck) {
-            this.onFrame0GoReceived(0);
+            this.onFrame0GoReceived(this.currentFrame, pktGen);
           }
-          if (this.waitingForFrame0Ack && (this.currentFrame === 0 || targetFrame >= this.currentFrame)) {
+          if (this.waitingForFrame0Ack && (pktGen === null || pktGen === this.syncGen) && targetFrame >= this.currentFrame) {
             this.waitingForFrame0Ack = false;
             this.hostGoDelayUntilMs = 0;
             this.setSyncWaitMute(false);
@@ -1849,21 +1903,21 @@
 
             if (f < this.currentFrame) {
               const delta = this.currentFrame - f;
-              const wasConfirmed = this.remoteFrameNums[rIdx] === f && this.remoteConfirmed[rIdx] === 1;
               const prevUsedMask = this.remoteFrameNums[rIdx] === f ? this.remoteInputs[rIdx] : 0;
 
               this.remoteInputs[rIdx] = mask;
               this.remoteConfirmed[rIdx] = 1;
               this.remoteFrameNums[rIdx] = f;
 
-              if (!wasConfirmed && prevUsedMask !== mask) {
+              // Toujours corriger si le masque reçu diffère de celui utilisé (même en cas de défaut initial)
+              if (prevUsedMask !== mask) {
                 if (delta <= this.MAX_ROLLBACK) {
                   this.stats.mispredictions += 1;
                   if (earliestMispredicted === -1 || f < earliestMispredicted) {
                     earliestMispredicted = f;
                   }
                 } else if (netplayPlayerIndex === 1) {
-                  // Pic de lag supérieur à la fenêtre de 15 frames : demander un Auto-Resync immédiat à l'Hôte
+                  // Pic de lag supérieur à la fenêtre rollback : demander un Auto-Resync propre (protégé par syncGen)
                   this.requestDesyncRecovery(f);
                 }
               }
@@ -1872,6 +1926,17 @@
               this.remoteConfirmed[rIdx] = 1;
               this.remoteFrameNums[rIdx] = f;
             }
+          }
+        }
+
+        // Mettre à jour le watermark contigu sans trou (indispensable pour des Zero-Work Snapshots 100 % sûrs)
+        while (true) {
+          const nextC = this.contiguousConfirmedRemoteFrame + 1;
+          const cIdx = nextC & this.BUFFER_MASK;
+          if (this.remoteFrameNums[cIdx] === nextC && this.remoteConfirmed[cIdx] === 1) {
+            this.contiguousConfirmedRemoteFrame = nextC;
+          } else {
+            break;
           }
         }
 
@@ -1906,14 +1971,13 @@
           for (let rf = startFrame; rf < this.currentFrame; rf++) {
             if (this.isWasmAsyncifyBusy()) break;
             const rIdx = rf & this.BUFFER_MASK;
-            // Ne recapturer la snapshot pendant un rollback que pour les frames non confirmées : -60% CPU !
+            // Ne recapturer la snapshot pendant un rollback que pour les frames non confirmées contiguëment : -60% CPU et 100 % sûr !
             if (rf > startFrame) {
               const sSlot = rf & this.SNAP_RING_MASK;
               const needsSnapshot =
-                rf > this.lastConfirmedRemoteFrame ||
-                rf === this.currentFrame - 1 ||
-                rf % 120 === 0;
-              if (needsSnapshot && (!this.heavySnapshotThrottle || (rf & 1) === 0 || rf % 120 === 0 || rf === this.currentFrame - 1)) {
+                rf > this.contiguousConfirmedRemoteFrame ||
+                rf === this.currentFrame - 1;
+              if (needsSnapshot && (!this.heavySnapshotThrottle || (rf & 1) === 0 || rf === this.currentFrame - 1)) {
                 this.captureSnapshot(rf);
               } else {
                 this.savestateFrames[sSlot] = -1;
@@ -1939,14 +2003,17 @@
             this.applyInputs(1, p2);
             this.forceApplyAllInputs = false;
 
-            if (rf > 0 && rf % 30 === 0) {
-              const csum = this.computeRamChecksum(rf);
-              this.localChecksums[rIdx] = csum;
-              this.localChecksumFrames[rIdx] = rf;
-            }
-
             if (this.originalMainLoopFunc) {
               this.originalMainLoopFunc();
+            }
+
+            // Calculer le checksum APRÈS exécution de la frame rf (toujours sur l'état post-frame exact !)
+            if (rf > 0 && rf % 60 === 0) {
+              const csum = this.computeRamChecksum(rf);
+              if (csum) {
+                this.localChecksums[rIdx] = csum;
+                this.localChecksumFrames[rIdx] = rf;
+              }
             }
           }
         } finally {
@@ -1979,20 +2046,20 @@
           }
         }
 
-        // 2. Planifier l'input local à (frame + INPUT_DELAY) et combler tout slot intermédiaire non initialisé
-        for (let tf = frame; tf <= frame + this.INPUT_DELAY; tf++) {
+        // 2. Planifier l'input local sans JAMAIS écraser une frame déjà planifiée/envoyée (zéro desync même si délai modifié)
+        const targetFrame = Math.max(frame + this.INPUT_DELAY, this.lastScheduledLocalFrame + 1);
+        for (let tf = Math.max(frame, this.lastScheduledLocalFrame + 1); tf <= targetFrame; tf++) {
           const tIdx = tf & this.BUFFER_MASK;
-          if (this.localFrameNums[tIdx] !== tf) {
-            this.localInputs[tIdx] = this.localLiveMask;
-            this.localFrameNums[tIdx] = tf;
-          }
+          this.localInputs[tIdx] = this.localLiveMask;
+          this.localFrameNums[tIdx] = tf;
         }
-        const targetFrame = frame + this.INPUT_DELAY;
-        const targetIdx = targetFrame & this.BUFFER_MASK;
-        this.localInputs[targetIdx] = this.localLiveMask;
-        this.localFrameNums[targetIdx] = targetFrame;
+        this.lastScheduledLocalFrame = targetFrame;
+        if (this.localFrameNums[rIdx] !== frame) {
+          this.localInputs[rIdx] = this.localLiveMask;
+          this.localFrameNums[rIdx] = frame;
+        }
 
-        // 3. Envoyer le paquet binaire 0x5A (N-7) à 60 Hz (24 octets seulement) pour garder frameAdvantage < 2 frames et zéro latence de prédiction
+        // 3. Envoyer le paquet binaire 0x5A (12 frames de redondance + syncGen) à 60 Hz
         if (this.localLiveMask !== this.lastBurstMask) {
           this.lastBurstMask = this.localLiveMask;
           this.inputBurstLeft = 8;
@@ -2016,9 +2083,9 @@
           this.stats.predictedFramesCount += 1;
         }
 
-        // 5. ZERO-WORK SNAPSHOT : ne sérialiser la RAM que si la frame est prédite (non confirmée) ou pour spectateur/checksum 120f !
-        // Sur un bon ping (inputs déjà confirmés), 0 sérialisation WASM/sec -> fluidité 60.00 FPS native !
-        const needsSnap = !isRemoteConfirmedNow || this.spectatorsCount > 0 || (frame > 0 && frame % 120 === 0);
+        // 5. ZERO-WORK SNAPSHOT 100 % SÛR : ne sauter la snapshot QUE si toutes les frames <= frame sont contiguëment confirmées !
+        const isContiguouslyConfirmed = frame <= this.contiguousConfirmedRemoteFrame;
+        const needsSnap = !isContiguouslyConfirmed || this.spectatorsCount > 0;
         if (needsSnap && !this.isWasmAsyncifyBusy()) {
           this.captureSnapshot(frame);
         }
@@ -2033,20 +2100,26 @@
           this.originalMainLoopFunc();
         }
 
-        // 6. Checksum RAM 68000 (0xCB) toutes les 120 frames (2.0s) : 4x moins de CPU, zéro micro-freeze
-        if (frame > 0 && frame % 120 === 0) {
-          const sSlot = frame & this.SNAP_RING_MASK;
-          if (this.savestateFrames[sSlot] !== frame && !this.isWasmAsyncifyBusy()) {
-            this.captureSnapshot(frame);
-          }
+        // 6. Checksum RAM 68000 (0xCB) toutes les 60 frames (1.0s) :
+        // Calculé APRÈS la frame, et envoyé par l'Hôte UNIQUEMENT une fois la frame 100 % confirmée post-rollback (0 faux desync !)
+        if (frame > 0 && frame % 60 === 0) {
           const csum = this.computeRamChecksum(frame);
-          this.localChecksums[rIdx] = csum;
-          this.localChecksumFrames[rIdx] = frame;
-          if (netplayPlayerIndex === 0) {
-            this.sendChecksumPacket(frame, csum);
-          } else {
-            this.verifyPendingChecksums();
+          if (csum) {
+            this.localChecksums[rIdx] = csum;
+            this.localChecksumFrames[rIdx] = frame;
           }
+        }
+        if (netplayPlayerIndex === 0) {
+          const nextDue = Math.floor((this.lastSentChecksumFrame || 0) / 60 + 1) * 60;
+          if (nextDue > 0 && nextDue <= this.contiguousConfirmedRemoteFrame && nextDue < this.currentFrame) {
+            const cIdx = nextDue & this.BUFFER_MASK;
+            if (this.localChecksumFrames[cIdx] === nextDue && this.localChecksums[cIdx]) {
+              this.lastSentChecksumFrame = nextDue;
+              this.sendChecksumPacket(nextDue, this.localChecksums[cIdx]);
+            }
+          }
+        } else {
+          this.verifyPendingChecksums();
         }
 
         const frameElapsed = performance.now() - frameT0;
@@ -2404,7 +2477,7 @@
           this.pendingSyncLoad = null;
           try {
             this.applyStateBytesSync(loadJob.bytes);
-            this.onRemoteSyncStateLoaded(loadJob.syncFrame);
+            this.onRemoteSyncStateLoaded(loadJob.syncFrame, loadJob.syncGen || 0);
           } catch (err) {
             console.warn('[CSW GGPO] Erreur sync loadState:', err);
             this.waitingForFrame0 = false;
@@ -2501,35 +2574,34 @@
           this.accumulatorMs -= this.FRAME_TIME_MS;
         }
 
-        // 5. Lissage EMA de l'avantage de frame (élimine l'oscillation ping-pong sur le jitter réseau)
+        // 5. Lissage EMA de l'avantage de frame (Time-Sync symétrique convergent Fightcade 2)
         const rawLocalAdv = peerActive ? this.currentFrame - this.remoteFrameAdvancement : 0;
         const rawRemoteAdv = peerActive ? (this.peerReportedAdvantage || 0) : 0;
-        this.smoothedLocalAdv = this.smoothedLocalAdv * 0.85 + rawLocalAdv * 0.15;
-        this.smoothedRemoteAdv = this.smoothedRemoteAdv * 0.85 + rawRemoteAdv * 0.15;
+        this.smoothedLocalAdv = this.smoothedLocalAdv * 0.82 + rawLocalAdv * 0.18;
+        this.smoothedRemoteAdv = this.smoothedRemoteAdv * 0.82 + rawRemoteAdv * 0.18;
         const smoothedRift = peerActive ? (this.smoothedLocalAdv - this.smoothedRemoteAdv) * 0.5 : 0;
+        this.stats.smoothedRift = Math.round(smoothedRift * 10) / 10;
 
-        // 5A. Garde d'horizon Rollback GGPO : ne jamais dépasser MAX_ROLLBACK frames non confirmées (évite les resyncs forcés sur pic Wi-Fi/4G)
-        const unconfirmedFrames = this.currentFrame - this.lastConfirmedRemoteFrame;
+        // 5A. Garde d'horizon Rollback GGPO basée sur la confirmation CONTIGUË (jamais dépasser MAX_ROLLBACK sans paquet)
+        const unconfirmedFrames = this.currentFrame - this.contiguousConfirmedRemoteFrame;
         if (peerActive && !isHeavy3dCore(currentCoreName) && this.currentFrame > this.INPUT_DELAY && unconfirmedFrames >= this.MAX_ROLLBACK) {
           if (!this.stallHoldSinceMs) this.stallHoldSinceMs = now;
-          // Continuer à renvoyer notre dernier paquet 0x5A toutes les 3 ticks pendant la pause pour débloquer le pair
-          this.stallResendCounter = (this.stallResendCounter + 1) % 3;
+          this.stallResendCounter = (this.stallResendCounter + 1) % 2;
           if (this.stallResendCounter === 0) {
-            this.send0x5APacket(Math.max(0, this.currentFrame - 1 + this.INPUT_DELAY));
+            this.send0x5APacket(Math.max(0, this.lastScheduledLocalFrame));
           }
-          if (now - this.stallHoldSinceMs < 1800) {
+          if (now - this.stallHoldSinceMs < 1500) {
             return;
           }
-          // Timeout de sécurité (pair figé > 1.8s) : relâcher temporairement
           this.stallHoldSinceMs = 0;
         } else {
           this.stallHoldSinceMs = 0;
         }
 
-        // 5B. Ralentissement doux si en avance au-delà de la zone morte (+1.5 frames) : max 1 frame sautée tous les 5 à 11 ticks
-        if (peerActive && smoothedRift >= 1.5) {
+        // 5B. Ralentissement doux si en avance au-delà de la zone morte (+1.2 frames) : max 1 frame sautée tous les 4 à 10 ticks
+        if (peerActive && smoothedRift >= 1.2) {
           this.paceHoldCounter += 1;
-          const skipPeriod = Math.max(5, Math.min(11, Math.round(13 - smoothedRift * 1.6)));
+          const skipPeriod = Math.max(4, Math.min(10, Math.round(12 - smoothedRift * 1.6)));
           if (this.paceHoldCounter >= skipPeriod) {
             this.paceHoldCounter = 0;
             this.accumulatorMs = Math.min(this.accumulatorMs, this.FRAME_TIME_MS * 0.5);
@@ -2569,16 +2641,18 @@
           this.processSpectatorStreaming();
         }
 
-        // 6. Rattrapage maîtrisé (max 1 frame bonus tous les 6 ticks si retard lissé <= -2.5 frames, zéro effet yoyo 120 FPS)
+        // 6. Rattrapage convergent Fightcade 2 : si en retard (<= -1.5f), 1 frame bonus tous les 4 ticks (ou rapide si retard >= 8f)
         if (this.catchUpCooldown > 0) this.catchUpCooldown -= 1;
-        const needsSmoothCatchUp = peerActive && smoothedRift <= -2.5 && this.catchUpCooldown === 0;
-        const needsClockCatchUp = this.accumulatorMs >= this.FRAME_TIME_MS * 1.85;
+        const isSeverelyBehind = peerActive && smoothedRift <= -8;
+        const needsSmoothCatchUp = peerActive && smoothedRift <= -1.5 && this.catchUpCooldown === 0;
+        const needsClockCatchUp = !isNative60Hz && this.accumulatorMs >= this.FRAME_TIME_MS * 1.85;
         if (
-          this.currentFrame >= 6 &&
+          this.currentFrame >= 4 &&
           !this.isWasmAsyncifyBusy() &&
-          (needsSmoothCatchUp || needsClockCatchUp)
+          (isSeverelyBehind || needsSmoothCatchUp || needsClockCatchUp)
         ) {
-          if (needsSmoothCatchUp) this.catchUpCooldown = 6;
+          if (isSeverelyBehind) this.catchUpCooldown = 1;
+          else if (needsSmoothCatchUp) this.catchUpCooldown = 4;
           this.accumulatorMs = Math.max(0, this.accumulatorMs - this.FRAME_TIME_MS);
           this.processIncomingPackets();
           if (!this.isWasmAsyncifyBusy()) {
@@ -3420,12 +3494,12 @@
       }
 
       if (msg.type === 'NETPLAY_FRAME0_ACK') {
-        window.__cswGgpoEngine?.onFrame0AckReceived(Number(msg.syncFrame || 0));
+        window.__cswGgpoEngine?.onFrame0AckReceived(Number(msg.syncFrame || 0), msg.syncGen ?? null);
         return;
       }
 
       if (msg.type === 'NETPLAY_FRAME0_GO') {
-        window.__cswGgpoEngine?.onFrame0GoReceived(Number(msg.syncFrame || 0));
+        window.__cswGgpoEngine?.onFrame0GoReceived(Number(msg.syncFrame || 0), msg.syncGen ?? null);
         return;
       }
 
@@ -3533,7 +3607,7 @@
       }
 
       if (msg.type === 'LOAD_STATE' && msg.stateBase64) {
-        applyLoadStateBase64(msg.stateBase64, msg.syncFrame || 0, Boolean(msg.isNetplaySync));
+        applyLoadStateBase64(msg.stateBase64, msg.syncFrame || 0, Boolean(msg.isNetplaySync), Number(msg.syncGen || 0));
         return;
       }
 
@@ -3544,8 +3618,11 @@
 
       if (msg.type === 'NETPLAY_REMOTE_BTN') {
         const ggpo = window.__cswGgpoEngine;
-        if (ggpo && ggpo.isActive()) {
-          ggpo.setRemoteFallbackButton(Number(msg.buttonIdx), Boolean(msg.pressed));
+        // Dès que le moteur GGPO tourne, ne jamais injecter d'inputs bruts hors timeline déterministe !
+        if (ggpo && ggpo.isRunning) {
+          if (ggpo.isActive()) {
+            ggpo.setRemoteFallbackButton(Number(msg.buttonIdx), Boolean(msg.pressed));
+          }
           return;
         }
         const remotePort = netplayPlayerIndex === 1 ? 0 : 1;
@@ -3855,10 +3932,11 @@
             if (pendingLoadState) {
               const toLoad = pendingLoadState;
               pendingLoadState = null;
-              setTimeout(() => applyLoadStateBase64(toLoad.b64, toLoad.syncFrame, toLoad.isNetplaySync), 150);
+              setTimeout(() => applyLoadStateBase64(toLoad.b64, toLoad.syncFrame, toLoad.isNetplaySync, toLoad.syncGen || 0), 150);
             }
 
             if (isNetplaySession) {
+              isolateNativeGamepadForNetplay();
               // Hook MainLoop.runIter immédiatement : le warmup de 30 frames + garde Asyncify sont gérés dans onMainLoopTick()
               window.__cswGgpoEngine?.start();
             }

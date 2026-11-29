@@ -514,12 +514,13 @@ export function UnifiedStageModal({
         p2pEngine?.resetPingAfterBoot?.();
         p2pEngine?.notifyGuestEmuReady?.();
       } else if (event.data.type === 'NETPLAY_FRAME0_ACK') {
-        p2pEngine?.sendFrame0Ack?.(Number(event.data.syncFrame || 0));
+        p2pEngine?.sendFrame0Ack?.(Number(event.data.syncFrame || 0), Number(event.data.syncGen || 0));
       } else if (event.data.type === 'NETPLAY_FRAME0_GO') {
-        p2pEngine?.sendFrame0Go?.(Number(event.data.syncFrame || 0));
+        p2pEngine?.sendFrame0Go?.(Number(event.data.syncFrame || 0), Number(event.data.syncGen || 0));
       } else if (event.data.type === 'NETPLAY_SYNC_COMPLETE') {
         p2pEngine?.resetPingAfterBoot?.();
         setNetplaySyncReady(true);
+        try { iframeRef.current?.contentWindow?.focus?.(); } catch {}
       } else if (event.data.type === 'NETPLAY_SPECTATOR_READY') {
         if (isSpectator) {
           firebaseFightcadeService.joinSpectate({
@@ -560,7 +561,11 @@ export function UnifiedStageModal({
         setSavedState(event.data.stateBase64);
         const slotName = event.data.slot || 'quick';
         if (slotName === 'frame0' || slotName === 'resync') {
-          p2pEngine?.sendFrame0State?.(event.data.stateBase64, Number(event.data.syncFrame || 0));
+          p2pEngine?.sendFrame0State?.(
+            event.data.stateBase64,
+            Number(event.data.syncFrame || 0),
+            Number(event.data.syncGen || 0)
+          );
         } else if (slotName === 'cloud_handoff') {
           onCloudCheckpoint?.(event.data.stateBase64);
         } else {
@@ -634,28 +639,34 @@ export function UnifiedStageModal({
         window.location.origin
       );
     };
-    p2pEngine.onFrame0State = (stateBase64, syncFrame = 0) => {
+    p2pEngine.onFrame0State = (stateBase64, syncFrame = 0, syncGen = 0) => {
       if (stateBase64) {
         iframeRef.current?.contentWindow?.postMessage(
-          { type: 'LOAD_STATE', stateBase64, syncFrame: Number(syncFrame || 0), isNetplaySync: true },
+          {
+            type: 'LOAD_STATE',
+            stateBase64,
+            syncFrame: Number(syncFrame || 0),
+            syncGen: Number(syncGen || 0),
+            isNetplaySync: true,
+          },
           window.location.origin
         );
       }
     };
     if (p2pEngine.pendingIncomingFrame0?.stateBase64) {
-      const { stateBase64, syncFrame } = p2pEngine.pendingIncomingFrame0;
+      const { stateBase64, syncFrame, syncGen } = p2pEngine.pendingIncomingFrame0;
       p2pEngine.pendingIncomingFrame0 = null;
-      p2pEngine.onFrame0State(stateBase64, syncFrame);
+      p2pEngine.onFrame0State(stateBase64, syncFrame, syncGen || 0);
     }
-    p2pEngine.onFrame0Ack = (syncFrame = 0) => {
+    p2pEngine.onFrame0Ack = (syncFrame = 0, syncGen = null) => {
       iframeRef.current?.contentWindow?.postMessage(
-        { type: 'NETPLAY_FRAME0_ACK', syncFrame: Number(syncFrame || 0) },
+        { type: 'NETPLAY_FRAME0_ACK', syncFrame: Number(syncFrame || 0), syncGen },
         window.location.origin
       );
     };
-    p2pEngine.onFrame0Go = (syncFrame = 0) => {
+    p2pEngine.onFrame0Go = (syncFrame = 0, syncGen = null) => {
       iframeRef.current?.contentWindow?.postMessage(
-        { type: 'NETPLAY_FRAME0_GO', syncFrame: Number(syncFrame || 0) },
+        { type: 'NETPLAY_FRAME0_GO', syncFrame: Number(syncFrame || 0), syncGen },
         window.location.origin
       );
     };
@@ -1124,7 +1135,7 @@ export function UnifiedStageModal({
     onInputDelayChange?.(clean);
     p2pEngine?.setInputDelay?.(clean);
     iframeRef.current?.contentWindow?.postMessage(
-      { type: 'SET_GGPO_OPTIONS', inputDelay: clean },
+      { type: 'SET_GGPO_OPTIONS', inputDelay: clean, manual: true },
       window.location.origin
     );
     if (session?.isNetplay && p2pEngine) {
@@ -1761,11 +1772,15 @@ export function UnifiedStageModal({
                   </div>
                 </div>
                 <div className="p-2 rounded-lg bg-neutral-950 border border-neutral-800">
-                  <div className="text-[9px] font-mono text-neutral-400">CPU / DÉLAI</div>
+                  <div className="text-[9px] font-mono text-neutral-400">CPU / RIFT</div>
                   <div className="text-xs font-mono font-black text-amber-300">
-                    {p2pStats?.avgFrameMs ? `${p2pStats.avgFrameMs}ms` : `${p2pStats?.currentFrame ?? 0}f`} · {p2pStats?.inputDelay ?? 2}f
+                    {p2pStats?.avgFrameMs ? `${p2pStats.avgFrameMs}ms` : '0ms'} · {p2pStats?.smoothedRift ?? 0}f
                   </div>
                 </div>
+              </div>
+              <div className="flex items-center justify-between text-[10px] font-mono text-neutral-400 px-0.5">
+                <span>Délai : <strong className="text-cyan-300">{p2pStats?.inputDelay ?? inputDelay}f</strong> (rec. {p2pStats?.recommendedDelay ?? 0}f)</span>
+                <span>Moteur : <strong className="text-emerald-300">{p2pStats?.rollbackMode || 'DIRECT'}</strong></span>
               </div>
               <div className="grid grid-cols-2 gap-1.5 pt-1">
                 <button

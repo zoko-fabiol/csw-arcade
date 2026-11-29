@@ -1,4 +1,4 @@
-const SHELL_CACHE_NAME = 'csw-arcade-shell-v41-zero-stutter';
+const SHELL_CACHE_NAME = 'csw-arcade-shell-v42-fightcade2-ggpo';
 const ENGINE_CACHE_NAME = 'csw-arcade-engine-v8';
 const ROMS_CACHE_NAME = 'csw-arcade-roms-v1';
 

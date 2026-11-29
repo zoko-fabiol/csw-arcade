@@ -294,7 +294,8 @@ export class RollbackP2PEngine {
     }
 
     const effectiveRtt = this.smoothedRttMs + Math.round(this.jitterMs * 1.1);
-    const rawRec = effectiveRtt < 25 ? 1 : effectiveRtt < 60 ? 2 : effectiveRtt < 105 ? 3 : 4;
+    // Courbe Fightcade 2 : 0f < 28ms, 1f < 65ms, 2f < 115ms, 3f < 170ms, 4f > 170ms
+    const rawRec = effectiveRtt <= 28 ? 0 : effectiveRtt <= 65 ? 1 : effectiveRtt <= 115 ? 2 : effectiveRtt <= 170 ? 3 : 4;
     const minD = Number(this.regionalProfile?.minDelay || 0);
     const maxD = Number(this.regionalProfile?.maxDelay || 4);
     const stabilizedRec = Math.max(minD, Math.min(maxD, rawRec));
@@ -710,9 +711,9 @@ export class RollbackP2PEngine {
         }
       }
       if (this.pendingFrame0State) {
-        const { stateBase64, syncFrame } = this.pendingFrame0State;
+        const { stateBase64, syncFrame, syncGen } = this.pendingFrame0State;
         this.pendingFrame0State = null;
-        this.sendFrame0State(stateBase64, syncFrame);
+        this.sendFrame0State(stateBase64, syncFrame, syncGen || 0);
       }
     };
     dc.onmessage = (e) => {
@@ -723,9 +724,9 @@ export class RollbackP2PEngine {
       try {
         const msg = JSON.parse(e.data);
         if (msg.type === 'FRAME0_STATE' && msg.stateBase64) {
-          this._deliverFrame0State(msg.stateBase64, Number(msg.syncFrame || 0));
+          this._deliverFrame0State(msg.stateBase64, Number(msg.syncFrame || 0), Number(msg.syncGen || 0));
         } else if (msg.type === 'FRAME0_CHUNK') {
-          this._handleIncomingChunk(msg.transferId, msg.index, msg.total, msg.chunk, msg.syncFrame);
+          this._handleIncomingChunk(msg.transferId, msg.index, msg.total, msg.chunk, msg.syncFrame, Number(msg.syncGen || 0));
         } else if (msg.type === 'GUEST_READY') {
           this.onGuestReady?.();
         } else if (msg.type === 'EMU_READY') {
@@ -735,9 +736,9 @@ export class RollbackP2PEngine {
             clearTimeout(this.frame0FallbackTimer);
             this.frame0FallbackTimer = null;
           }
-          this.onFrame0Ack?.(Number(msg.syncFrame || 0));
+          this.onFrame0Ack?.(Number(msg.syncFrame || 0), msg.syncGen ?? null);
         } else if (msg.type === 'FRAME0_GO') {
-          this.onFrame0Go?.(Number(msg.syncFrame || 0));
+          this.onFrame0Go?.(Number(msg.syncFrame || 0), msg.syncGen ?? null);
         } else if (msg.type === 'NETPLAY_EVENT' && msg.eventData) {
           this._deliverNetplayEvent(msg.eventData);
         }
@@ -799,31 +800,33 @@ export class RollbackP2PEngine {
     this.onRelayButtonFallback?.({ syncType: 'GUEST_READY' });
   }
 
-  sendFrame0Ack(syncFrame = 0) {
+  sendFrame0Ack(syncFrame = 0, syncGen = 0) {
     this.pendingAckTransferId = null;
     if (this.frame0FallbackTimer) {
       clearTimeout(this.frame0FallbackTimer);
       this.frame0FallbackTimer = null;
     }
+    const cleanGen = Number(syncGen || 0) & 0xff;
     if (this.reliableChannel?.readyState === 'open') {
       try {
-        this.reliableChannel.send(JSON.stringify({ type: 'FRAME0_ACK', syncFrame }));
+        this.reliableChannel.send(JSON.stringify({ type: 'FRAME0_ACK', syncFrame, syncGen: cleanGen }));
       } catch {
         /* noop */
       }
     }
-    this.onRelayButtonFallback?.({ syncType: 'FRAME0_ACK', syncFrame });
+    this.onRelayButtonFallback?.({ syncType: 'FRAME0_ACK', syncFrame, syncGen: cleanGen });
   }
 
-  sendFrame0Go(syncFrame = 0) {
+  sendFrame0Go(syncFrame = 0, syncGen = 0) {
+    const cleanGen = Number(syncGen || 0) & 0xff;
     if (this.reliableChannel?.readyState === 'open') {
       try {
-        this.reliableChannel.send(JSON.stringify({ type: 'FRAME0_GO', syncFrame }));
+        this.reliableChannel.send(JSON.stringify({ type: 'FRAME0_GO', syncFrame, syncGen: cleanGen }));
       } catch {
         /* noop */
       }
     }
-    this.onRelayButtonFallback?.({ syncType: 'FRAME0_GO', syncFrame });
+    this.onRelayButtonFallback?.({ syncType: 'FRAME0_GO', syncFrame, syncGen: cleanGen });
   }
 
   updateRollbackTelemetry(emuStats = {}) {
@@ -835,6 +838,12 @@ export class RollbackP2PEngine {
     }
     if (typeof emuStats.frameAdvantage === 'number') {
       this.stats.frameAdvantage = emuStats.frameAdvantage;
+    }
+    if (typeof emuStats.smoothedRift === 'number') {
+      this.stats.smoothedRift = emuStats.smoothedRift;
+    }
+    if (typeof emuStats.rollbackMode === 'string') {
+      this.stats.rollbackMode = emuStats.rollbackMode;
     }
     if (typeof emuStats.currentFrame === 'number') {
       this.stats.currentFrame = emuStats.currentFrame;
@@ -894,13 +903,14 @@ export class RollbackP2PEngine {
     }
   }
 
-  _deliverFrame0State(stateBase64, syncFrame = 0) {
+  _deliverFrame0State(stateBase64, syncFrame = 0, syncGen = 0) {
     if (!stateBase64) return;
+    const cleanGen = Number(syncGen || 0) & 0xff;
     if (typeof this.onFrame0State === 'function') {
       this.pendingIncomingFrame0 = null;
-      this.onFrame0State(stateBase64, Number(syncFrame || 0));
+      this.onFrame0State(stateBase64, Number(syncFrame || 0), cleanGen);
     } else {
-      this.pendingIncomingFrame0 = { stateBase64, syncFrame: Number(syncFrame || 0) };
+      this.pendingIncomingFrame0 = { stateBase64, syncFrame: Number(syncFrame || 0), syncGen: cleanGen };
     }
   }
 
@@ -910,6 +920,7 @@ export class RollbackP2PEngine {
     const magic = view.getUint8(0);
     if (magic !== 0xf0 && magic !== 0xf1) return;
     const transferNum = view.getUint32(1, false);
+    const syncGen = (transferNum >>> 24) & 0xff;
     const index = view.getUint16(5, false);
     const total = view.getUint16(7, false);
     const syncFrame = view.getUint32(9, false);
@@ -920,7 +931,7 @@ export class RollbackP2PEngine {
 
     let entry = this.incomingStateTransfers.get(baseId);
     if (!entry) {
-      entry = { total, syncFrame, magic, chunks: new Map(), totalBytes: 0 };
+      entry = { total, syncFrame, syncGen, magic, chunks: new Map(), totalBytes: 0 };
       this.incomingStateTransfers.set(baseId, entry);
     }
     const payload = new Uint8Array(buffer, 13);
@@ -953,17 +964,17 @@ export class RollbackP2PEngine {
       } else {
         reconstructed = new TextDecoder().decode(merged);
       }
-      this._deliverFrame0State(reconstructed, entry.syncFrame);
+      this._deliverFrame0State(reconstructed, entry.syncFrame, entry.syncGen);
     }
   }
 
-  _handleIncomingChunk(transferId, index, total, chunk, syncFrame = 0) {
+  _handleIncomingChunk(transferId, index, total, chunk, syncFrame = 0, syncGen = 0) {
     if (!transferId || typeof index !== 'number' || !total || !chunk) return;
     const baseId = String(transferId).replace(/_(rtc|ws)$/, '');
     if (this.lastDeliveredTransferId === baseId) return;
     let entry = this.incomingStateTransfers.get(transferId);
     if (!entry) {
-      entry = { total, syncFrame: Number(syncFrame || 0), chunks: new Map() };
+      entry = { total, syncFrame: Number(syncFrame || 0), syncGen: Number(syncGen || 0) & 0xff, chunks: new Map() };
       this.incomingStateTransfers.set(transferId, entry);
     }
     entry.chunks.set(index, chunk);
@@ -977,7 +988,7 @@ export class RollbackP2PEngine {
       this.incomingStateTransfers.delete(`${baseId}_rtc`);
       this.incomingStateTransfers.delete(`${baseId}_ws`);
       this.lastDeliveredTransferId = baseId;
-      this._deliverFrame0State(parts.join(''), entry.syncFrame);
+      this._deliverFrame0State(parts.join(''), entry.syncFrame, entry.syncGen);
     }
   }
 
@@ -1021,11 +1032,11 @@ export class RollbackP2PEngine {
         clearTimeout(this.frame0FallbackTimer);
         this.frame0FallbackTimer = null;
       }
-      this.onFrame0Ack?.(Number(data.syncFrame || 0));
+      this.onFrame0Ack?.(Number(data.syncFrame || 0), data.syncGen ?? null);
       return;
     }
     if (data.syncType === 'FRAME0_GO') {
-      this.onFrame0Go?.(Number(data.syncFrame || 0));
+      this.onFrame0Go?.(Number(data.syncFrame || 0), data.syncGen ?? null);
       return;
     }
     if (data.syncType === 'FRAME0_CHUNK' && data.stateBase64) {
@@ -1034,7 +1045,8 @@ export class RollbackP2PEngine {
         data.chunkIndex,
         data.chunkTotal,
         data.stateBase64,
-        data.syncFrame
+        data.syncFrame,
+        data.syncGen || 0
       );
       return;
     }
@@ -1184,14 +1196,16 @@ export class RollbackP2PEngine {
     }
   }
 
-  sendFrame0State(stateBase64, syncFrame = 0) {
+  sendFrame0State(stateBase64, syncFrame = 0, syncGen = 0) {
     if (!stateBase64) return;
     if (this.frame0FallbackTimer) {
       clearTimeout(this.frame0FallbackTimer);
       this.frame0FallbackTimer = null;
     }
     const cleanSyncFrame = Number(syncFrame || 0);
-    const transferNum = ((Date.now() & 0x7fffffff) ^ ((cleanSyncFrame & 0xffff) << 8)) >>> 0;
+    const cleanGen = Number(syncGen || 0) & 0xff;
+    // Encodage de syncGen dans les 8 bits de poids fort de transferNum (rétrocompatible, 0 octet en plus)
+    const transferNum = (((cleanGen << 24) | ((Date.now() ^ ((cleanSyncFrame & 0xffff) << 4)) & 0x00ffffff)) >>> 0);
     const transferId = `f0bin_${transferNum}`;
     this.pendingAckTransferId = transferId;
     let sentOverRtc = false;
@@ -1242,11 +1256,11 @@ export class RollbackP2PEngine {
             dc.send(pkt);
           }
         } catch {
-          this.pendingFrame0State = { stateBase64, syncFrame: cleanSyncFrame };
+          this.pendingFrame0State = { stateBase64, syncFrame: cleanSyncFrame, syncGen: cleanGen };
         }
       })();
     } else {
-      this.pendingFrame0State = { stateBase64, syncFrame: cleanSyncFrame };
+      this.pendingFrame0State = { stateBase64, syncFrame: cleanSyncFrame, syncGen: cleanGen };
     }
 
     const dispatchWsChunks = async () => {
@@ -1265,6 +1279,7 @@ export class RollbackP2PEngine {
             chunkTotal: wsTotal,
             stateBase64: chunk,
             syncFrame: cleanSyncFrame,
+            syncGen: cleanGen,
           });
           if (i + 1 < wsTotal) {
             await new Promise((r) => setTimeout(r, 16));
