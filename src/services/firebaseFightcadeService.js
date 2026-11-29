@@ -177,6 +177,11 @@ class FirebaseFightcadeService {
           name: this.identity.name,
           region: this.identity.region || 'FR',
         });
+        if (this.ws2 && this.ws2.readyState === WebSocket.OPEN) {
+          try {
+            this.ws2.send(JSON.stringify({ type: 'IDENTIFY', uid: this.identity.uid, name: this.identity.name, region: this.identity.region || 'FR' }));
+          } catch {}
+        }
       }
       this.refreshAllPresences();
     });
@@ -210,6 +215,7 @@ class FirebaseFightcadeService {
         this.wsConnected = true;
         this.wsReconnectDelay = 600;
         this.wsTransport = wsUrl.includes('workers.dev') ? 'cf-edge' : 'vps';
+        this._ensureSecondaryRelay(wsUrl);
         this.sendWs({
           type: 'IDENTIFY',
           uid: this.identity?.uid,
@@ -531,11 +537,43 @@ class FirebaseFightcadeService {
   }
 
   sendRelayInput(targetUid, payload = {}) {
-    this.sendWs({
-      type: 'RELAY_INPUT',
-      targetUid,
-      ...payload,
-    });
+    const msg = { type: 'RELAY_INPUT', targetUid, ...payload };
+    this.sendWs(msg);
+    // Relais mondial mixte : les petits paquets temps réel (inputs/ping) partent aussi sur le 2e relais (VPS <-> Cloudflare Edge)
+    if (!payload.stateBase64 && this.ws2 && this.ws2.readyState === WebSocket.OPEN) {
+      try { this.ws2.send(JSON.stringify(msg)); } catch {}
+    }
+  }
+
+  // 2e WebSocket relais : l'autre réseau (Cloudflare Edge si le primaire est le VPS, et inversement)
+  _ensureSecondaryRelay(primaryUrl) {
+    if (typeof window === 'undefined' || this.ws2 || this._ws2Closed) return;
+    const isLocal = window.location.hostname === 'localhost' || window.location.hostname === '127.0.0.1';
+    if (isLocal) return;
+    const cfEdgeUrl = 'wss://csw-arcade-signaling.clausephwandji044.workers.dev/ws/netplay';
+    const vpsUrl = `${window.location.protocol === 'https:' ? 'wss:' : 'ws:'}//${window.location.host}/ws/netplay`;
+    const url = primaryUrl.includes('workers.dev') ? vpsUrl : cfEdgeUrl;
+    try {
+      const sock = new WebSocket(url);
+      this.ws2 = sock;
+      sock.onopen = () => {
+        try {
+          sock.send(JSON.stringify({ type: 'IDENTIFY', uid: this.identity?.uid, name: this.identity?.name, region: this.identity?.region || 'FR' }));
+        } catch {}
+      };
+      sock.onmessage = (event) => {
+        try {
+          const data = JSON.parse(event.data);
+          if (data?.type === 'REMOTE_BTN_RELAY' || data?.type === 'RELAY_INPUT') this.relayInputListener?.(data);
+        } catch {}
+      };
+      const retry = () => {
+        if (this.ws2 === sock) this.ws2 = null;
+        setTimeout(() => this._ensureSecondaryRelay(primaryUrl), 3000);
+      };
+      sock.onclose = retry;
+      sock.onerror = () => {};
+    } catch {}
   }
 
   onRelayInput(cb) {

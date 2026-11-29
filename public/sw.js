@@ -1,4 +1,4 @@
-const SHELL_CACHE_NAME = 'csw-arcade-shell-v47-vps-race';
+const SHELL_CACHE_NAME = 'csw-arcade-shell-v48-global-relay-mix';
 const ENGINE_CACHE_NAME = 'csw-arcade-engine-v8';
 const ROMS_CACHE_NAME = 'csw-arcade-roms-v1';
 
