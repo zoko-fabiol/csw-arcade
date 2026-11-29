@@ -1,4 +1,4 @@
-const SHELL_CACHE_NAME = 'csw-arcade-shell-v38-perf-60fps';
+const SHELL_CACHE_NAME = 'csw-arcade-shell-v39-ggpo-calibrated';
 const ENGINE_CACHE_NAME = 'csw-arcade-engine-v8';
 const ROMS_CACHE_NAME = 'csw-arcade-roms-v1';
 
