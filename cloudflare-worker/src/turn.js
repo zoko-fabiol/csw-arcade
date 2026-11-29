@@ -3,7 +3,10 @@
  * Remplace la lecture statique de config.php tout en priorisant le relais UDP.
  */
 
+const VPS_TURN_HOST = '2.24.63.111:3478';
+
 const BASE_STUN_SERVERS = [
+  { urls: `stun:${VPS_TURN_HOST}` },
   { urls: 'stun:stun.cloudflare.com:3478' },
   { urls: 'stun:stun.l.google.com:19302' },
 ];
@@ -31,7 +34,29 @@ export function normalizeTurnEntries(cfList) {
   return built;
 }
 
+// Identifiants éphémères coturn (TURN REST API, HMAC-SHA1) pour le relais unique du VPS
+export async function buildVpsTurnEntry(env, nowSec = Math.floor(Date.now() / 1000)) {
+  const secret = env?.VPS_TURN_SECRET || '';
+  if (!secret || !globalThis.crypto?.subtle) return null;
+  const username = `${nowSec + 86400}:csw`;
+  const enc = new TextEncoder();
+  const key = await crypto.subtle.importKey('raw', enc.encode(secret), { name: 'HMAC', hash: 'SHA-1' }, false, ['sign']);
+  const sig = new Uint8Array(await crypto.subtle.sign('HMAC', key, enc.encode(username)));
+  let bin = '';
+  for (const b of sig) bin += String.fromCharCode(b);
+  return { urls: [`turn:${VPS_TURN_HOST}?transport=udp`], username, credential: btoa(bin) };
+}
+
+const isTurnEntry = (e) => (Array.isArray(e.urls) ? e.urls : [e.urls]).some((u) => String(u).startsWith('turn'));
+
 export async function getIceServers(env, fetchImpl = fetch) {
+  const vps = await buildVpsTurnEntry(env).catch(() => null);
+  const servers = await getCloudflareIceServers(env, fetchImpl);
+  if (!vps) return servers;
+  return [...servers.filter((e) => !isTurnEntry(e)), vps, ...servers.filter(isTurnEntry)];
+}
+
+async function getCloudflareIceServers(env, fetchImpl = fetch) {
   const cfKeyId = env?.CLOUDFLARE_TURN_KEY_ID || '';
   const cfToken = env?.CLOUDFLARE_TURN_API_TOKEN || '';
 
@@ -82,7 +107,7 @@ export async function handleTurnCredentialsRequest(env, corsHeaders = {}) {
   return new Response(
     JSON.stringify({
       ok: true,
-      mode: hasTurn ? 'cloudflare-anycast-turn' : 'stun-only',
+      mode: !hasTurn ? 'stun-only' : env?.VPS_TURN_SECRET ? 'vps-coturn+cloudflare-turn' : 'cloudflare-anycast-turn',
       iceServers,
     }),
     {

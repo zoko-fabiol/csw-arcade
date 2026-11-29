@@ -2,8 +2,13 @@
  * Pilier 3B : Moteur WebRTC DataChannel (UDP-like) + Buffer Circulaire Rollback (8 frames).
  */
 
+const VPS_TURN_IP = '2.24.63.111';
+const RELAY_HOLD_VPS_MS = 1800;
+const RELAY_HOLD_CLOUDFLARE_MS = 4200;
+
 function buildIceServers() {
   const servers = [
+    { urls: `stun:${VPS_TURN_IP}:3478` },
     { urls: 'stun:stun.cloudflare.com:3478' },
     { urls: 'stun:stun.l.google.com:19302' },
     { urls: 'stun:stun1.l.google.com:19302' },
@@ -36,7 +41,7 @@ function buildIceServers() {
 
 const ICE_SERVERS = buildIceServers();
 
-const TURN_STORAGE_KEY = 'csw_cf_turn_cache_v1';
+const TURN_STORAGE_KEY = 'csw_cf_turn_cache_v2';
 let cachedDynamicTurnServers = null;
 let dynamicTurnFetchPromise = null;
 
@@ -44,7 +49,7 @@ try {
   if (typeof localStorage !== 'undefined') {
     const saved = JSON.parse(localStorage.getItem(TURN_STORAGE_KEY) || 'null');
     if (saved && Array.isArray(saved.iceServers) && saved.iceServers.length > 0 && saved.expiresAt > Date.now()) {
-      cachedDynamicTurnServers = saved.iceServers;
+      cachedDynamicTurnServers = compactIceServers(saved.iceServers);
     }
   }
 } catch {}
@@ -263,10 +268,20 @@ export class RollbackP2PEngine {
       const remoteCand = report.get(nominatedPair.remoteCandidateId);
       const isRelay = localCand?.candidateType === 'relay' || remoteCand?.candidateType === 'relay';
       const relayProto = (localCand?.relayProtocol || localCand?.protocol || remoteCand?.protocol || '').toLowerCase();
-      const resolvedState = isRelay ? (relayProto === 'tcp' || relayProto === 'tls' ? 'turn-tcp' : 'turn-udp') : 'p2p-direct';
+      const relayAddr = String(localCand?.address || localCand?.ip || '');
+      const isVpsRelay = isRelay && (relayAddr === VPS_TURN_IP || String(localCand?.url || '').includes(VPS_TURN_IP));
+      const resolvedState = isRelay
+        ? relayProto === 'tcp' || relayProto === 'tls'
+          ? 'turn-tcp'
+          : isVpsRelay
+            ? 'turn-vps'
+            : 'turn-udp'
+        : 'p2p-direct';
       this.icePathState = resolvedState;
-      if (this.udpChannel?.readyState === 'open' || this.stats.p2pState === 'connected' || this.stats.p2pState === 'turn-udp' || this.stats.p2pState === 'turn-tcp' || this.stats.p2pState === 'p2p-direct') {
-        if (this.stats.p2pState !== resolvedState) {
+      this.stats.iceRttMs = Math.round((nominatedPair.currentRoundTripTime || 0) * 1000);
+      this.stats.icePairLabel = `${localCand?.candidateType || '?'}->${remoteCand?.candidateType || '?'}`;
+      if (this.udpChannel?.readyState === 'open' || this.stats.p2pState === 'connected' || this.stats.p2pState === 'turn-udp' || this.stats.p2pState === 'turn-vps' || this.stats.p2pState === 'turn-tcp' || this.stats.p2pState === 'p2p-direct') {
+        if (this.stats.p2pState !== resolvedState || true) {
           this.stats.p2pState = resolvedState;
           this.emitStats(true);
         }
@@ -389,12 +404,30 @@ export class RollbackP2PEngine {
       rtcpMuxPolicy: 'require',
     });
 
+    // Cascade ICE : P2P direct (host/srflx) immédiat -> relais VPS unique (+1.8 s) -> TURN Cloudflare (+4.2 s)
+    // Évite que WebRTC nomine un TURN lointain (ex. 606 ms Wi-Fi <-> 4G même pays) avant la perforation NAT directe.
     this.pc.onicecandidate = (e) => {
-      if (e.candidate) {
-        const json = e.candidate.toJSON();
+      if (!e.candidate) return;
+      const json = e.candidate.toJSON();
+      const text = String(json.candidate || '');
+      const isRelay = / typ relay/.test(text);
+      const sendNow = () => {
+        if (this.destroyed) return;
         this.localCandidates.push(json);
         this.onSignalIce?.(json);
+      };
+      if (!isRelay || forceRelay) {
+        sendNow();
+        return;
       }
+      const isVps = text.includes(VPS_TURN_IP) || String(e.url || '').includes(VPS_TURN_IP);
+      const delay = isVps ? RELAY_HOLD_VPS_MS : RELAY_HOLD_CLOUDFLARE_MS;
+      setTimeout(() => {
+        if (this.destroyed || !this.pc) return;
+        const st = this.pc.iceConnectionState;
+        if (st === 'connected' || st === 'completed' || this.udpChannel?.readyState === 'open') return;
+        sendNow();
+      }, delay);
     };
 
     this.pc.onnegotiationneeded = async () => {
@@ -1350,7 +1383,7 @@ export class RollbackP2PEngine {
     }
     if (buffer.byteLength === 9 && magic === PACKET_PONG_BIN) {
       const ts = view.getFloat64(1, false);
-      if (this.stats.p2pState !== 'turn-udp' && this.stats.p2pState !== 'p2p-direct') {
+      if (this.stats.p2pState !== 'turn-udp' && this.stats.p2pState !== 'turn-vps' && this.stats.p2pState !== 'p2p-direct') {
         this.stats.p2pState = this.icePathState || 'connected';
       }
       this._recordRttSample(performance.now() - ts);

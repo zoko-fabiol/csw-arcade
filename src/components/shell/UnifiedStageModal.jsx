@@ -1355,7 +1355,9 @@ export function UnifiedStageModal({
                     {ping}ms
                     {p2pStats.p2pState === 'p2p-direct'
                       ? ' P2P'
-                      : p2pStats.p2pState === 'turn-udp'
+                      : p2pStats.p2pState === 'turn-vps'
+                        ? ' TURN-VPS'
+                        : p2pStats.p2pState === 'turn-udp'
                         ? ' TURN'
                         : p2pStats.p2pState === 'turn-tcp'
                           ? ' TURN-TCP'
@@ -1778,7 +1780,9 @@ export function UnifiedStageModal({
                 <span className="text-neutral-300 font-bold">
                   {p2pStats?.p2pState === 'p2p-direct'
                     ? '⚡ P2P Direct UDP'
-                    : p2pStats?.p2pState === 'turn-udp'
+                    : p2pStats?.p2pState === 'turn-vps'
+                      ? `🌐 Relais VPS unique (${p2pStats.icePairLabel || ''} · ICE ${p2pStats.iceRttMs || '?'}ms)`
+                      : p2pStats?.p2pState === 'turn-udp'
                       ? '🌐 TURN Anycast UDP'
                       : p2pStats?.p2pState === 'edge-relay' || p2pStats?.p2pState === 'relay-vps'
                         ? '🛡️ Edge Relay'
