@@ -157,14 +157,18 @@ export class SignalingHubDO extends DurableObject {
       return new Response('Expected WebSocket upgrade', { status: 426 });
     }
     const url = new URL(request.url);
-    const channelType = url.pathname.endsWith('/ws/voice') ? 'voice' : 'netplay';
+    const channelType = url.pathname.endsWith('/ws/voice')
+      ? 'voice'
+      : url.pathname.startsWith('/ws/match/')
+        ? 'match'
+        : 'netplay';
     const pair = new WebSocketPair();
     const [client, server] = Object.values(pair);
 
     this.ctx.acceptWebSocket(server, [channelType]);
     server.serializeAttachment({
       channelType,
-      uid: null,
+      uid: url.searchParams.get('uid') || null,
       name: 'Joueur',
       rank: 'D',
       region: 'FR',
@@ -181,6 +185,19 @@ export class SignalingHubDO extends DurableObject {
   }
 
   async webSocketMessage(ws, raw) {
+    const att = ws.deserializeAttachment() || {};
+
+    // Mode /ws/match/:matchId : transfert binaire zéro-copie direct au pair (secours pare-feu strict sans JSON/Base64)
+    if (att.channelType === 'match' && typeof raw !== 'string') {
+      const peers = this.ctx.getWebSockets('match');
+      for (const peer of peers) {
+        if (peer !== ws) {
+          try { peer.send(raw); } catch {}
+        }
+      }
+      return;
+    }
+
     let msg;
     try {
       msg = JSON.parse(typeof raw === 'string' ? raw : new TextDecoder().decode(raw));
@@ -189,7 +206,22 @@ export class SignalingHubDO extends DurableObject {
     }
     if (!msg || typeof msg !== 'object') return;
 
-    const att = ws.deserializeAttachment() || {};
+    if (att.channelType === 'match') {
+      if (msg.type === 'PING') {
+        this._sendJson(ws, { type: 'PONG', clientTime: msg.clientTime || 0, serverTime: Date.now() });
+        return;
+      }
+      if (msg.type === 'IDENTIFY' && msg.uid) {
+        ws.serializeAttachment({ ...att, uid: String(msg.uid).slice(0, 64) });
+        return;
+      }
+      const peers = this.ctx.getWebSockets('match');
+      for (const peer of peers) {
+        if (peer !== ws) this._sendJson(peer, { ...msg, fromUid: att.uid || msg.fromUid || null });
+      }
+      return;
+    }
+
     if (att.channelType === 'voice') {
       this._handleVoiceMessage(ws, att, msg);
     } else {

@@ -172,6 +172,10 @@ export class RollbackP2PEngine {
     this.cleanupCallbacks = [];
     this.hasRemoteDesc = false;
     this.processingRemoteDesc = false;
+    this.makingOffer = false;
+    this.polite = !this.isHost;
+    this.disconnectedAtMs = 0;
+    this.onIceRecovered = null;
     this.initialOfferSent = false;
     this.lastRenegotiateTs = 0;
     this.destroyed = false;
@@ -351,14 +355,17 @@ export class RollbackP2PEngine {
     }
   }
 
-  async initConnection() {
+  async initConnection({ forceRelay = false } = {}) {
     const dynTurn = await Promise.race([
       fetchDynamicTurnServers(),
-      new Promise((r) => setTimeout(() => r([]), 3500)),
+      new Promise((r) => setTimeout(() => r([]), 2500)),
     ]);
+    const iceServers = [...ICE_SERVERS, ...(Array.isArray(dynTurn) ? dynTurn : [])];
+    this._lastIceServers = iceServers;
     this.pc = new RTCPeerConnection({
-      iceServers: [...ICE_SERVERS, ...(Array.isArray(dynTurn) ? dynTurn : [])],
-      iceCandidatePoolSize: 4,
+      iceServers,
+      iceCandidatePoolSize: 6,
+      iceTransportPolicy: forceRelay ? 'relay' : 'all',
       bundlePolicy: 'max-bundle',
       rtcpMuxPolicy: 'require',
     });
@@ -372,61 +379,56 @@ export class RollbackP2PEngine {
     };
 
     this.pc.onnegotiationneeded = async () => {
-      if (!this.isHost || !this.initialOfferSent || this.destroyed || !this.pc) return;
+      if (!this.isHost || !this.initialOfferSent || this.destroyed || !this.pc || this.makingOffer) return;
       if (this.pc.signalingState !== 'stable') return;
+      this.makingOffer = true;
       try {
         const offer = await this.pc.createOffer();
         await this.pc.setLocalDescription(offer);
         this.onRenegotiateOffer?.(offer);
       } catch {
         /* noop */
+      } finally {
+        this.makingOffer = false;
       }
     };
 
-    // Laisser 6s à WebRTC (STUN + Cloudflare Anycast TURN UDP + signalisation VPS) avant d'afficher relay-vps
+    // Laisser 7s à WebRTC (STUN + Cloudflare Anycast TURN UDP + signalisation Edge) avant d'afficher edge-relay
     if (this.connectTimeoutTimer) clearTimeout(this.connectTimeoutTimer);
     this.connectTimeoutTimer = setTimeout(() => {
       if (this.destroyed || !this.pc) return;
       if (this.udpChannel?.readyState !== 'open') {
-        this.stats.p2pState = 'relay-vps';
+        this.stats.p2pState = 'edge-relay';
         this.emitStats();
         this.startPingLoop();
       }
-    }, 6000);
+    }, 7000);
 
-    // Auto-récupération P2P à 8.5s puis 16s UNIQUEMENT si ICE n'est pas déjà en train de négocier ('checking'/'connected')
-    const scheduleP2pRecovery = (delayMs, timerKey) => {
+    // Auto-récupération P2P éclair (modèle VoiceBridge : 3.5s puis 9s avec forceRelay TURN si nécessaire)
+    const scheduleP2pRecovery = (delayMs, timerKey, useRelay = false) => {
       if (this[timerKey]) clearTimeout(this[timerKey]);
       this[timerKey] = setTimeout(async () => {
         if (this.destroyed || !this.pc) return;
         if (this.udpChannel?.readyState === 'open') return;
         const iceState = this.pc.iceConnectionState;
-        if (iceState === 'checking' || iceState === 'connected' || iceState === 'completed') return;
-        if (this.isHost) {
-          try {
-            if (typeof this.pc.restartIce === 'function') this.pc.restartIce();
-            if (this.pc.signalingState === 'stable' || this.pc.signalingState === 'have-local-offer') {
-              const offer = await this.pc.createOffer({ iceRestart: true });
-              await this.pc.setLocalDescription(offer);
-              this.localOffer = offer;
-              this.onRenegotiateOffer?.(offer);
-            }
-          } catch {
-            /* noop */
-          }
-        } else {
-          this.onRelayButtonFallback?.({ syncType: 'REQUEST_OFFER' });
-        }
+        if (iceState === 'connected' || iceState === 'completed') return;
+        if (iceState === 'checking' && !useRelay) return;
+        await this.restartIceConnection({ forceRelay: useRelay });
       }, delayMs);
     };
-    scheduleP2pRecovery(8500, 'p2pUpgradeRetryTimer');
-    scheduleP2pRecovery(16000, 'p2pSecondRetryTimer');
+    scheduleP2pRecovery(3500, 'p2pUpgradeRetryTimer', false);
+    scheduleP2pRecovery(9000, 'p2pSecondRetryTimer', true);
 
     this.pc.oniceconnectionstatechange = () => {
       const s = this.pc?.iceConnectionState || 'closed';
       if (s === 'connected' || s === 'completed') {
+        const downtimeMs = this.disconnectedAtMs > 0 ? performance.now() - this.disconnectedAtMs : 0;
+        this.disconnectedAtMs = 0;
         this.stats.p2pState = this.icePathState || 'connected';
         this._refreshIcePathType();
+        if (downtimeMs >= 1800) {
+          this.onIceRecovered?.(Math.round(downtimeMs));
+        }
       } else if (this.udpChannel?.readyState !== 'open') {
         this.stats.p2pState = s;
       }
@@ -434,25 +436,16 @@ export class RollbackP2PEngine {
       this.onStateChange?.(s);
 
       if ((s === 'disconnected' || s === 'failed') && !this.destroyed) {
+        if (!this.disconnectedAtMs) this.disconnectedAtMs = performance.now();
         if (this.iceRestartTimer) clearTimeout(this.iceRestartTimer);
-        this.iceRestartTimer = setTimeout(async () => {
+        const restartDelay = s === 'failed' ? 250 : 1200;
+        this.iceRestartTimer = setTimeout(() => {
           if (this.destroyed || !this.pc) return;
           const cur = this.pc.iceConnectionState;
-          if ((cur === 'disconnected' || cur === 'failed') && this.isHost) {
-            try {
-              if (typeof this.pc.restartIce === 'function') {
-                this.pc.restartIce();
-              }
-              if (this.pc.signalingState === 'stable') {
-                const offer = await this.pc.createOffer({ iceRestart: true });
-                await this.pc.setLocalDescription(offer);
-                this.onRenegotiateOffer?.(offer);
-              }
-            } catch {
-              /* noop */
-            }
+          if (cur === 'disconnected' || cur === 'failed') {
+            this.restartIceConnection({ forceRelay: cur === 'failed' });
           }
-        }, 1500);
+        }, restartDelay);
       } else if (s === 'connected' || s === 'completed') {
         if (this.iceRestartTimer) {
           clearTimeout(this.iceRestartTimer);
@@ -498,13 +491,58 @@ export class RollbackP2PEngine {
     return null;
   }
 
+  /**
+   * Relance ICE immédiatement (modèle VoiceBridge) ; si forceRelay=true, force Cloudflare Anycast TURN UDP.
+   */
+  async restartIceConnection({ forceRelay = false } = {}) {
+    if (this.destroyed || !this.pc) return false;
+    if (forceRelay && typeof this.pc.setConfiguration === 'function' && this._lastIceServers) {
+      try {
+        this.pc.setConfiguration({
+          iceServers: this._lastIceServers,
+          iceCandidatePoolSize: 6,
+          iceTransportPolicy: 'relay',
+          bundlePolicy: 'max-bundle',
+          rtcpMuxPolicy: 'require',
+        });
+      } catch {}
+    }
+    if (!this.isHost) {
+      this.onRelayButtonFallback?.({ syncType: 'REQUEST_OFFER', forceRelay: Boolean(forceRelay) });
+      return true;
+    }
+    if (this.makingOffer) return false;
+    this.makingOffer = true;
+    try {
+      if (typeof this.pc.restartIce === 'function') this.pc.restartIce();
+      if (this.pc.signalingState !== 'stable') {
+        try { await this.pc.setLocalDescription({ type: 'rollback' }); } catch {}
+      }
+      const offer = await this.pc.createOffer({ iceRestart: true });
+      await this.pc.setLocalDescription(offer);
+      this.localOffer = offer;
+      this.onRenegotiateOffer?.(offer);
+      return true;
+    } catch {
+      return false;
+    } finally {
+      this.makingOffer = false;
+    }
+  }
+
   async acceptRenegotiateOffer(offer) {
     if (!this.pc || this.destroyed || !offer || this.processingRemoteDesc) return null;
     if (offer.ts && offer.ts <= this.lastRenegotiateTs) return null;
+    const offerCollision = this.makingOffer || this.pc.signalingState !== 'stable';
+    if (offerCollision && !this.polite) return null;
     this.lastRenegotiateTs = offer.ts || Date.now();
     this.processingRemoteDesc = true;
     try {
+      if (offerCollision) {
+        try { await this.pc.setLocalDescription({ type: 'rollback' }); } catch {}
+      }
       await this.pc.setRemoteDescription(new RTCSessionDescription({ type: offer.type, sdp: offer.sdp }));
+      this.hasRemoteDesc = true;
       await this.flushCandidates();
       const answer = await this.pc.createAnswer();
       await this.pc.setLocalDescription(answer);
@@ -929,7 +967,11 @@ export class RollbackP2PEngine {
     if (!data) return;
     if (data.syncType === 'REQUEST_OFFER') {
       if (this.isHost) {
-        this.onRequestOffer?.();
+        if (data.forceRelay) {
+          this.restartIceConnection({ forceRelay: true });
+        } else {
+          this.onRequestOffer?.();
+        }
       }
       return;
     }
@@ -939,7 +981,7 @@ export class RollbackP2PEngine {
     }
     if (data.syncType === 'PONG' && typeof data.t === 'number') {
       if (this.udpChannel?.readyState !== 'open') {
-        this.stats.p2pState = 'relay-vps';
+        this.stats.p2pState = 'edge-relay';
         this._recordRttSample(performance.now() - data.t);
       }
       return;

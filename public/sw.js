@@ -1,4 +1,4 @@
-const SHELL_CACHE_NAME = 'csw-arcade-shell-v39-ggpo-calibrated';
+const SHELL_CACHE_NAME = 'csw-arcade-shell-v40-webrtc-voicegrade';
 const ENGINE_CACHE_NAME = 'csw-arcade-engine-v8';
 const ROMS_CACHE_NAME = 'csw-arcade-roms-v1';
 

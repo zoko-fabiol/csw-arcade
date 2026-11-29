@@ -677,6 +677,17 @@ export function UnifiedStageModal({
         } catch {}
       }
     };
+    p2pEngine.onIceRecovered = (downtimeMs) => {
+      showRamToast('record', `🔄 Liaison WebRTC rétablie (${Math.round(downtimeMs / 100) / 10}s)`);
+      if (session?.isNetplay && session?.isHost) {
+        try {
+          iframeRef.current?.contentWindow?.postMessage(
+            { type: 'EXPORT_NETPLAY_SYNC', slot: 'resync', force: true },
+            window.location.origin
+          );
+        } catch {}
+      }
+    };
     p2pEngine.onNetplayEvent = (ev) => {
       if (!ev || !ev.event) return;
       const peerName = ev.senderName || session?.opponentName || 'Votre adversaire';
@@ -1330,9 +1341,9 @@ export function UnifiedStageModal({
                     {p2pStats.p2pState === 'p2p-direct'
                       ? ' P2P'
                       : p2pStats.p2pState === 'turn-udp'
-                        ? ' CF'
-                        : p2pStats.p2pState === 'relay-vps'
-                          ? ' WS'
+                        ? ' TURN'
+                        : p2pStats.p2pState === 'edge-relay' || p2pStats.p2pState === 'relay-vps'
+                          ? ' EDGE'
                           : ''}
                   </span>
                 )}
@@ -1719,15 +1730,25 @@ export function UnifiedStageModal({
             {/* Télémétrie GGPO temps réel */}
             <div className="p-3 rounded-xl bg-neutral-900 border border-cyan-500/30 space-y-2">
               <div className="flex items-center justify-between text-[11px] font-mono">
-                <span className="text-neutral-400 font-bold uppercase">Moteur Rollback 60.00 FPS</span>
+                <span className="text-neutral-300 font-bold">
+                  {p2pStats?.p2pState === 'p2p-direct'
+                    ? '⚡ P2P Direct UDP'
+                    : p2pStats?.p2pState === 'turn-udp'
+                      ? '🌐 TURN Anycast UDP'
+                      : p2pStats?.p2pState === 'edge-relay' || p2pStats?.p2pState === 'relay-vps'
+                        ? '🛡️ Edge Relay'
+                        : '⏳ Négociation ICE…'}
+                </span>
                 <span className="px-2 py-0.5 rounded bg-emerald-950 border border-emerald-500/50 text-emerald-300 font-black">
                   SYNC {p2pStats?.syncStatus || '100%'}
                 </span>
               </div>
               <div className="grid grid-cols-3 gap-2 text-center">
                 <div className="p-2 rounded-lg bg-neutral-950 border border-neutral-800">
-                  <div className="text-[9px] font-mono text-neutral-400">PING RTT</div>
-                  <div className="text-xs font-mono font-black text-emerald-300">{p2pStats?.pingMs ?? 0} ms</div>
+                  <div className="text-[9px] font-mono text-neutral-400">PING / JITTER</div>
+                  <div className="text-xs font-mono font-black text-emerald-300">
+                    {p2pStats?.pingMs ?? 0}ms{p2pStats?.jitterMs ? ` ±${p2pStats.jitterMs}` : ''}
+                  </div>
                 </div>
                 <div className="p-2 rounded-lg bg-neutral-950 border border-neutral-800">
                   <div className="text-[9px] font-mono text-neutral-400">ROLLBACK</div>
@@ -1736,9 +1757,33 @@ export function UnifiedStageModal({
                   </div>
                 </div>
                 <div className="p-2 rounded-lg bg-neutral-950 border border-neutral-800">
-                  <div className="text-[9px] font-mono text-neutral-400">FRAME #</div>
-                  <div className="text-xs font-mono font-black text-amber-300">{p2pStats?.currentFrame ?? 0}</div>
+                  <div className="text-[9px] font-mono text-neutral-400">DÉLAI / FRAME</div>
+                  <div className="text-xs font-mono font-black text-amber-300">
+                    {p2pStats?.inputDelay ?? 2}f · #{p2pStats?.currentFrame ?? 0}
+                  </div>
                 </div>
+              </div>
+              <div className="grid grid-cols-2 gap-1.5 pt-1">
+                <button
+                  type="button"
+                  onClick={() => {
+                    p2pEngine?.restartIceConnection?.({ forceRelay: false });
+                    showRamToast('record', '🔄 Relance ICE P2P en cours…');
+                  }}
+                  className="py-1.5 px-2 rounded-lg bg-neutral-800 hover:bg-neutral-700 border border-neutral-700 text-[11px] font-bold text-cyan-200 transition-colors"
+                >
+                  Relancer ICE P2P
+                </button>
+                <button
+                  type="button"
+                  onClick={() => {
+                    p2pEngine?.restartIceConnection?.({ forceRelay: true });
+                    showRamToast('record', '🌐 Bascule forcée sur Cloudflare TURN UDP…');
+                  }}
+                  className="py-1.5 px-2 rounded-lg bg-neutral-800 hover:bg-neutral-700 border border-neutral-700 text-[11px] font-bold text-amber-200 transition-colors"
+                >
+                  Forcer TURN UDP
+                </button>
               </div>
             </div>
 

@@ -197,12 +197,18 @@ class FirebaseFightcadeService {
       const envWs = typeof import.meta !== 'undefined' ? import.meta.env?.VITE_NETPLAY_WS_URL : '';
       const isHttps = window.location.protocol === 'https:';
       const wsProto = isHttps ? 'wss:' : 'ws:';
-      const wsUrl = envWs ? envWs : `${wsProto}//${window.location.host}/ws/netplay`;
+      const isLocal = window.location.hostname === 'localhost' || window.location.hostname === '127.0.0.1';
+      const cfEdgeUrl = 'wss://csw-arcade-signaling.clausephwandji044.workers.dev/ws/netplay';
+      const vpsUrl = `${wsProto}//${window.location.host}/ws/netplay`;
+      let wsUrl = envWs || (isLocal ? vpsUrl : (this._useVpsWsFallback ? vpsUrl : cfEdgeUrl));
+      let openedThisAttempt = false;
       this.ws = new WebSocket(wsUrl);
 
       this.ws.onopen = () => {
+        openedThisAttempt = true;
         this.wsConnected = true;
-        this.wsReconnectDelay = 700;
+        this.wsReconnectDelay = 600;
+        this.wsTransport = wsUrl.includes('workers.dev') ? 'cf-edge' : 'vps';
         this.sendWs({
           type: 'IDENTIFY',
           uid: this.identity?.uid,
@@ -245,8 +251,12 @@ class FirebaseFightcadeService {
           clearInterval(this.wsKeepaliveTimer);
           this.wsKeepaliveTimer = null;
         }
-        const delay = this.wsReconnectDelay || 700;
-        this.wsReconnectDelay = Math.min(8000, Math.round(delay * 1.5));
+        // Si Cloudflare Edge n'a pas pu ouvrir, basculer automatiquement sur le VPS au prochain essai (et vice versa)
+        if (!openedThisAttempt && !envWs && !isLocal) {
+          this._useVpsWsFallback = !this._useVpsWsFallback;
+        }
+        const delay = this.wsReconnectDelay || 600;
+        this.wsReconnectDelay = Math.min(4000, Math.round(delay * 1.5));
         setTimeout(() => this.initWebSocket(), delay);
       };
 
@@ -254,8 +264,8 @@ class FirebaseFightcadeService {
         this.wsConnected = false;
       };
     } catch {
-      const delay = this.wsReconnectDelay || 1200;
-      this.wsReconnectDelay = Math.min(8000, Math.round(delay * 1.5));
+      const delay = this.wsReconnectDelay || 1000;
+      this.wsReconnectDelay = Math.min(4000, Math.round(delay * 1.5));
       setTimeout(() => this.initWebSocket(), delay);
     }
   }

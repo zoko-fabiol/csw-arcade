@@ -46,6 +46,15 @@ export default {
       return handleVoiceBridgeRequest(request, env, cors);
     }
 
+    if (url.pathname.startsWith('/ws/match/')) {
+      const matchId = decodeURIComponent(url.pathname.slice('/ws/match/'.length)).replace(/[^a-zA-Z0-9_-]/g, '').slice(0, 64);
+      if (!matchId) {
+        return Response.json({ error: 'Missing matchId.' }, { status: 400, headers: cors });
+      }
+      const matchStub = env.SIGNALING_HUB.getByName(`match:${matchId}`);
+      return matchStub.fetch(request);
+    }
+
     if (url.pathname === '/ws/voice' || url.pathname === '/ws/netplay') {
       const hubStub = env.SIGNALING_HUB.getByName('global-hub');
       return hubStub.fetch(request);
