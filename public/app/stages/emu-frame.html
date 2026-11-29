@@ -303,8 +303,17 @@
 
     function startNetplayGamepadLoop() {
       if (!isNetplaySession || netplayPlayerIndex === 2 || netplayGamepadRafId) return;
+      const hasConnectedGamepad = () => {
+        try {
+          const pads = navigator.getGamepads ? navigator.getGamepads() : [];
+          for (let i = 0; i < pads.length; i++) {
+            if (pads[i] && pads[i].connected) return true;
+          }
+        } catch {}
+        return false;
+      };
       const poll = () => {
-        if (!isNetplaySession) {
+        if (!isNetplaySession || !hasConnectedGamepad()) {
           netplayGamepadRafId = null;
           return;
         }
@@ -352,7 +361,16 @@
         } catch {}
         netplayGamepadRafId = requestAnimationFrame(poll);
       };
-      netplayGamepadRafId = requestAnimationFrame(poll);
+      const ensureStarted = () => {
+        if (!netplayGamepadRafId && isNetplaySession && hasConnectedGamepad()) {
+          netplayGamepadRafId = requestAnimationFrame(poll);
+        }
+      };
+      if (!window.__cswNetplayGpListener) {
+        window.__cswNetplayGpListener = true;
+        window.addEventListener('gamepadconnected', ensureStarted);
+      }
+      ensureStarted();
     }
 
     window.captureStageStream = (fps = 30) => {
@@ -622,8 +640,12 @@
     function startRamCreditWatcher() {
       if (isNetplaySession) return;
       if (ramWatcherTimer) clearInterval(ramWatcherTimer);
+      if (!liveCreditAddrs.length) {
+        ramWatcherTimer = null;
+        return;
+      }
       ramWatcherTimer = setInterval(() => {
-        if (isSyncingCredits || isNetplaySession) return;
+        if (isSyncingCredits || isNetplaySession || !liveCreditAddrs.length) return;
         const decoded = readRamCredits();
         if (decoded >= 0 && decoded <= 99 && decoded < romCreditsInGame && romCreditsInGame - decoded <= 2) {
           romCreditsInGame = decoded;
@@ -631,7 +653,7 @@
           targetWalletCoins = decoded;
           notifyParent('SYNC_WALLET_FROM_RAM', { coins: decoded });
         }
-      }, 150);
+      }, 400);
     }
 
     // Forcer la synchronisation exacte des crédits du portefeuille dans la RAM de la ROM (déclenché par la touche 5 ou le bouton Sync Crédits)
@@ -2774,23 +2796,7 @@
             return { ram: mod.HEAPU8.subarray(ptr, ptr + size), isRawSystemRam: true };
           }
         }
-        if (isNetplaySession) {
-          const ggpo = window.__cswGgpoEngine;
-          if (!ggpo?.isActive() || ggpo.isWasmAsyncifyBusy()) return null;
-          const snap = ggpo.getLatestSnapshotBytes();
-          return snap && snap.length > 4096 ? { ram: snap, isRawSystemRam: false } : null;
-        }
-        // Savestate RAM complet (fallback si _retro_get_memory_data absent) : limiter la fréquence pour éviter tout micro-freeze WASM
-        const now = performance.now();
-        if (cswRamTelemetry.lastSavestateScanMs && now - cswRamTelemetry.lastSavestateScanMs < 2200) {
-          return null;
-        }
-        cswRamTelemetry.lastSavestateScanMs = now;
-        const state = window.EJS_emulator?.gameManager?.getState?.();
-        if (state && state.length > 4096) {
-          const bytes = state instanceof Uint8Array ? state : new Uint8Array(state);
-          return { ram: bytes, isRawSystemRam: false };
-        }
+        // Ne JAMAIS appeler gameManager.getState() en boucle pendant le jeu (retro_serialize synchrone de 2-6 Mo = saccades + coupures audio)
       } catch {}
       return null;
     }
@@ -3090,20 +3096,16 @@
       let p1Rounds = null;
       let p2Rounds = null;
 
-      // N'utiliser les offsets absolus de RAM_GAME_PROFILES que sur une vraie vue RAM système ;
-      // sur un savestate RetroArch complet, utiliser le scanner heuristique multi-format (BCD / Big-Endian / Little-Endian).
-      if (isRawSystemRam && cswRamTelemetry.profile) {
-        const res = cswRamTelemetry.profile.read(ram);
-        if (res) {
-          score = Number(res.score || 0);
-          lives = typeof res.lives === 'number' ? res.lives : null;
-          p1Rounds = typeof res.p1Rounds === 'number' ? res.p1Rounds : null;
-          p2Rounds = typeof res.p2Rounds === 'number' ? res.p2Rounds : null;
-        }
-      } else {
-        const res = runHeuristicRamScan(ram, isRawSystemRam);
+      // N'exécuter que les lectures O(1) par profil sur vue RAM système directe (zéro copie, zéro scan heuristique multi-Mo)
+      if (!isRawSystemRam || !cswRamTelemetry.profile) {
+        return;
+      }
+      const res = cswRamTelemetry.profile.read(ram);
+      if (res) {
         score = Number(res.score || 0);
         lives = typeof res.lives === 'number' ? res.lives : null;
+        p1Rounds = typeof res.p1Rounds === 'number' ? res.p1Rounds : null;
+        p2Rounds = typeof res.p2Rounds === 'number' ? res.p2Rounds : null;
       }
 
       const maxScoreCap = isLowScoreSportsTitle(cswRamTelemetry.gameTitle) ? 300 : 5000000;
@@ -3144,22 +3146,25 @@
         emitRamAutoScore(cswRamTelemetry.peakScore, 'milestone');
       }
 
+      const changed = score !== cswRamTelemetry.lastScore || lives !== cswRamTelemetry.lastLives;
       cswRamTelemetry.lastScore = score;
       if (lives !== null) cswRamTelemetry.lastLives = lives;
       if (p1Rounds !== null) cswRamTelemetry.lastP1Rounds = p1Rounds;
       if (p2Rounds !== null) cswRamTelemetry.lastP2Rounds = p2Rounds;
 
-      notifyParent('RAM_TELEMETRY_TICK', {
-        score: Math.max(score, cswRamTelemetry.peakScore),
-        liveScore: score,
-        lives,
-        mode: cswRamTelemetry.profile ? 'profile' : 'heuristic',
-      });
+      if (changed) {
+        notifyParent('RAM_TELEMETRY_TICK', {
+          score: Math.max(score, cswRamTelemetry.peakScore),
+          liveScore: score,
+          lives,
+          mode: 'profile',
+        });
+      }
     }
 
     function startRamTelemetry(gameTitle, core) {
       if (cswRamTelemetry.timer) clearInterval(cswRamTelemetry.timer);
-      // Suspendre le scan RAM (jusqu'à 6 Mo) pendant les matchs Netplay pour éliminer les micro-freezes et le jitter ping
+      // Suspendre le scan RAM pendant les matchs Netplay pour éliminer les micro-freezes et le jitter ping
       if (isNetplaySession) {
         cswRamTelemetry.timer = null;
         return;
@@ -3184,8 +3189,12 @@
       cswRamTelemetry.livesCandidates.clear();
       cswRamTelemetry.lockedLivesAddr = null;
 
-      const intervalMs = isHeavy3dCore(lowerCore) ? 1500 : 900;
-      cswRamTelemetry.timer = setInterval(tickRamTelemetry, intervalMs);
+      // Ne démarrer le timer léger (O(1)) que si un profil RAM dédié existe pour ce jeu
+      if (!cswRamTelemetry.profile) {
+        cswRamTelemetry.timer = null;
+        return;
+      }
+      cswRamTelemetry.timer = setInterval(tickRamTelemetry, 2500);
     }
 
     window.addEventListener('message', (event) => {

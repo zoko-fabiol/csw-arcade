@@ -170,6 +170,13 @@ export function UnifiedStageModal({
     if (isSpectator) return;
     try {
       iframeRef.current?.contentWindow?.postMessage({ type: 'PAUSE_EMU' }, window.location.origin);
+      // Sauvegarde Cloud Handoff uniquement à la pause (jamais en boucle pendant le jeu pour éviter tout freeze)
+      if (session?.kind !== 'j2me' && !session?.isNetplay) {
+        iframeRef.current?.contentWindow?.postMessage(
+          { type: 'EXPORT_STATE', slot: 'cloud_handoff' },
+          window.location.origin
+        );
+      }
     } catch {}
     if (!fromRemote && session?.isNetplay && !opponentLeftModal) {
       p2pEngine?.sendNetplayEvent?.({
@@ -261,6 +268,7 @@ export function UnifiedStageModal({
       if (!session) return;
       if (e.key === 'Tab') {
         e.preventDefault();
+        if (e.repeat) return;
         if (pauseMenuOpen) closePauseMenuAndResume();
         else openPauseMenu();
         return;
@@ -269,6 +277,8 @@ export function UnifiedStageModal({
         if (['Space', 'Enter', 'ArrowUp', 'ArrowDown', 'ArrowLeft', 'ArrowRight'].includes(e.code) || [' ', 'Enter', 'ArrowUp', 'ArrowDown', 'ArrowLeft', 'ArrowRight'].includes(e.key)) {
           e.preventDefault();
         }
+        // Éviter le flood postMessage (~30x/s) lors d'un maintien de touche (réduit la latence d'entrée)
+        if (e.repeat) return;
         try {
           iframeRef.current?.contentWindow?.postMessage(
             {
@@ -597,23 +607,8 @@ export function UnifiedStageModal({
     return () => clearInterval(id);
   }, [session?.gameId, session?.title, session?.core, session?.kind, bootKey]);
 
-  // Sauvegarde automatique Cloud Handoff en arrière-plan (espacée sur les cœurs 3D lourds pour éviter tout freeze)
-  useEffect(() => {
-    if (!session || session.kind === 'j2me' || session.isNetplay) return;
-    const isHeavy = ['n64', 'mupen64plus_next', 'psx', 'ps1', 'pcsx_rearmed', 'nds', 'melonds'].includes(
-      String(session.core || '').toLowerCase()
-    );
-    const intervalMs = isHeavy ? 45000 : 20000;
-    const id = setInterval(() => {
-      try {
-        iframeRef.current?.contentWindow?.postMessage(
-          { type: 'EXPORT_STATE', slot: 'cloud_handoff' },
-          window.location.origin
-        );
-      } catch {}
-    }, intervalMs);
-    return () => clearInterval(id);
-  }, [session, bootKey]);
+  // Cloud Handoff déclenché uniquement à la pause (openPauseMenu) et à la fermeture (handleClose)
+  // pour éliminer toute sérialisation WASM synchrone (saccades + craquements audio) pendant le jeu.
 
   // Pont P2P entrant : répercuter les paquets GGPO, inputs distants, événements multijoueur et le savestate Frame 0 dans l'iframe de l'émulateur
   useEffect(() => {
@@ -872,6 +867,7 @@ export function UnifiedStageModal({
   const gamepadActionRef = useRef({});
 
   // Raccourcis manette physique : Select = Sync Crédits (Coin), Double Start = Menu du jeu
+  // Ne lance la boucle RAF que si au moins une manette est effectivement connectée (0 overhead CPU sinon)
   useEffect(() => {
     if (!session || session.kind === 'j2me' || typeof navigator === 'undefined' || !navigator.getGamepads) {
       return undefined;
@@ -881,16 +877,35 @@ export function UnifiedStageModal({
     let prevStart = false;
     let lastStartTapAt = 0;
 
+    const hasConnectedPad = () => {
+      try {
+        const pads = navigator.getGamepads();
+        for (let i = 0; i < pads.length; i += 1) {
+          if (pads[i]?.connected) return true;
+        }
+      } catch {}
+      return false;
+    };
+
     const pollPad = () => {
       try {
         const pads = navigator.getGamepads();
+        let anyConnected = false;
         let selectNow = false;
         let startNow = false;
         for (let i = 0; i < pads.length; i += 1) {
           const p = pads[i];
-          if (!p?.buttons) continue;
+          if (!p?.connected || !p?.buttons) continue;
+          anyConnected = true;
           if (p.buttons[8]?.pressed) selectNow = true;
           if (p.buttons[9]?.pressed) startNow = true;
+        }
+
+        if (!anyConnected) {
+          rafId = 0;
+          prevSelect = false;
+          prevStart = false;
+          return;
         }
 
         const actions = gamepadActionRef.current;
@@ -917,8 +932,24 @@ export function UnifiedStageModal({
       rafId = requestAnimationFrame(pollPad);
     };
 
-    rafId = requestAnimationFrame(pollPad);
+    const startIfConnected = () => {
+      if (!rafId && hasConnectedPad()) {
+        rafId = requestAnimationFrame(pollPad);
+      }
+    };
+    const onDisconnected = () => {
+      if (rafId && !hasConnectedPad()) {
+        cancelAnimationFrame(rafId);
+        rafId = 0;
+      }
+    };
+
+    window.addEventListener('gamepadconnected', startIfConnected);
+    window.addEventListener('gamepaddisconnected', onDisconnected);
+    startIfConnected();
     return () => {
+      window.removeEventListener('gamepadconnected', startIfConnected);
+      window.removeEventListener('gamepaddisconnected', onDisconnected);
       if (rafId) cancelAnimationFrame(rafId);
     };
   }, [session]);

@@ -1065,8 +1065,8 @@ export default function App() {
       data-universe={platformMode}
       className="u-shell-bg u-mobile-flow-root flex flex-col h-[100dvh] w-screen overflow-hidden font-sans text-neutral-100 pt-safe-pwa"
     >
-      {/* Topbar Unifiée Thématisée par Console — Fixe en haut sur mobile portrait, flux normal sans masquage sur paysage/tablette */}
-      <header className="u-header-bg sticky top-0 md:static border-b shrink-0 z-30 px-2.5 sm:px-4 py-1.5 sm:py-2 space-y-1.5">
+      {/* Topbar Unifiée Thématisée par Console — masquée pendant une partie (0 layout/paint/GPU derrière le jeu) */}
+      <header className={`u-header-bg sticky top-0 md:static border-b shrink-0 z-30 px-2.5 sm:px-4 py-1.5 sm:py-2 space-y-1.5 ${stageSession ? 'hidden' : ''}`}>
         {/* Ligne 1 : Identité Console + Statut Système + Actions */}
         <div className="flex items-center justify-between gap-2">
           <div className="flex items-center gap-2 min-w-0">
@@ -1436,8 +1436,8 @@ export default function App() {
         )}
       </header>
 
-      {/* Corps Unifié : Dock Salons CSW Arcade (Desktop gauche / Mobile Bottom Bar) + Vue Active */}
-      <div className="u-mobile-flow-container flex flex-1 min-h-0 overflow-hidden relative">
+      {/* Corps Unifié : Dock Salons CSW Arcade (Desktop gauche / Mobile Bottom Bar) + Vue Active — masqué pendant le jeu */}
+      <div className={`u-mobile-flow-container flex flex-1 min-h-0 overflow-hidden relative ${stageSession ? 'hidden' : ''}`}>
         <FightcadeChannelsDock
           activeChannels={activeChannels}
           selectedChannelId={selectedChannelId}

@@ -1254,12 +1254,12 @@
         if (type === 'webgl' || type === 'webgl2' || type === 'experimental-webgl') {
           _gameCanvas = this;
           attributes = Object.assign({}, attributes, {
-            powerPreference: LOW_POWER ? 'low-power' : 'default',
+            powerPreference: LOW_POWER ? 'low-power' : 'high-performance',
             desynchronized: false,
             alpha: false,
             antialias: false,
-            // preserveDrawingBuffer force une copie complète à chaque image : inutile en mode stream externe
-            preserveDrawingBuffer: !LOW_POWER
+            // Toujours false pour éviter une copie complète du framebuffer GPU à chaque image (60x/s)
+            preserveDrawingBuffer: false
           });
         }
         return _origGetContext.call(this, type, attributes);
@@ -1408,8 +1408,18 @@
         } catch(e) {}
       };
       purgeBuiltInGamepad();
-      const purgeObserver = new MutationObserver(purgeBuiltInGamepad);
+      let purgeScheduled = false;
+      const purgeObserver = new MutationObserver(() => {
+        if (purgeScheduled) return;
+        purgeScheduled = true;
+        setTimeout(() => {
+          purgeScheduled = false;
+          purgeBuiltInGamepad();
+        }, 120);
+      });
       purgeObserver.observe(document.body, { childList: true, subtree: true });
+      // Déconnecter le MutationObserver quelques secondes après le boot pour 0 overhead DOM en jeu
+      setTimeout(() => { try { purgeObserver.disconnect(); } catch {} }, 12000);
 
       window.EJS_ready = () => {
         console.log('[VFS Injection] EJS_ready reçu, interception synchrone startGame...');
