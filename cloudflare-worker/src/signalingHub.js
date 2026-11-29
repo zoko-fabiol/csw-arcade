@@ -535,18 +535,43 @@ export class SignalingHubDO extends DurableObject {
         break;
       }
 
+      case 'PEER_PING': {
+        if (data.targetUid) {
+          this._pushNetplayUser(data.targetUid, { type: 'PEER_PING', fromUid: att.uid || null, ts: data.ts }, ws);
+        }
+        break;
+      }
+
+      case 'PEER_PONG': {
+        if (data.targetUid) {
+          this._pushNetplayUser(data.targetUid, { type: 'PEER_PONG', fromUid: att.uid || null, ts: data.ts }, ws);
+        }
+        break;
+      }
+
       case 'RELAY_INPUT': {
         if (!data.targetUid) break;
         this._pushNetplayUser(
           data.targetUid,
           {
-            type: 'RELAY_INPUT',
+            type: 'REMOTE_BTN_RELAY',
             fromUid: att.uid || null,
             buttonIdx: data.buttonIdx,
             pressed: data.pressed,
             frame: data.frame,
             packetHex: data.packetHex,
             packetB64: data.packetB64,
+            syncType: data.syncType,
+            transferId: data.transferId,
+            chunkIndex: data.chunkIndex,
+            chunkTotal: data.chunkTotal,
+            stateBase64: data.stateBase64,
+            syncFrame: data.syncFrame,
+            syncGen: data.syncGen,
+            isHost: data.isHost,
+            eventData: data.eventData,
+            t: data.t,
+            forceRelay: data.forceRelay,
             ts: Date.now(),
           },
           ws

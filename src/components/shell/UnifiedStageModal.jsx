@@ -1513,6 +1513,9 @@ export function UnifiedStageModal({
                       <div className={`font-black ${(session.isHost ? localEmuReady : remoteEmuReady) ? 'text-emerald-400' : 'text-amber-300 animate-pulse'}`}>
                         {(session.isHost ? localEmuReady : remoteEmuReady) ? 'Moteur prêt ✅' : 'Chargement… ⏳'}
                       </div>
+                      {session.isHost && !localEmuReady && statusText && (
+                        <div className="text-[10px] font-mono text-neutral-400 truncate">{statusText}</div>
+                      )}
                     </div>
                     <div className="p-3 rounded-xl bg-neutral-950 border border-neutral-800 space-y-1">
                       <div className="text-[10px] font-mono text-rose-300 font-bold">
@@ -1521,17 +1524,42 @@ export function UnifiedStageModal({
                       <div className={`font-black ${(!session.isHost ? localEmuReady : remoteEmuReady) ? 'text-emerald-400' : 'text-amber-300 animate-pulse'}`}>
                         {(!session.isHost ? localEmuReady : remoteEmuReady) ? 'Moteur prêt ✅' : 'Chargement… ⏳'}
                       </div>
+                      {!session.isHost && !localEmuReady && statusText && (
+                        <div className="text-[10px] font-mono text-neutral-400 truncate">{statusText}</div>
+                      )}
                     </div>
                   </div>
                 </>
               )}
-              <button
-                type="button"
-                onClick={handleCloseStage}
-                className="px-4 py-2 rounded-xl bg-neutral-800 hover:bg-neutral-700 text-xs font-bold text-neutral-300 transition-colors"
-              >
-                {isSpectator ? 'Quitter le mode Spectateur' : 'Annuler & Quitter'}
-              </button>
+              <div className="flex items-center justify-center gap-2">
+                {!isSpectator && (
+                  <button
+                    type="button"
+                    onClick={() => {
+                      p2pEngine?.restartIceConnection?.({ forceRelay: true });
+                      if (session.isHost) {
+                        iframeRef.current?.contentWindow?.postMessage(
+                          { type: 'EXPORT_NETPLAY_SYNC', slot: 'frame0', force: true },
+                          window.location.origin
+                        );
+                      } else {
+                        p2pEngine?.notifyGuestEmuReady?.();
+                      }
+                      showRamToast('record', '🔄 Relance synchro + Cloudflare TURN UDP…');
+                    }}
+                    className="px-4 py-2 rounded-xl bg-cyan-500/20 hover:bg-cyan-500/30 border border-cyan-500/50 text-xs font-bold text-cyan-200 transition-colors"
+                  >
+                    Relancer synchro / TURN
+                  </button>
+                )}
+                <button
+                  type="button"
+                  onClick={handleCloseStage}
+                  className="px-4 py-2 rounded-xl bg-neutral-800 hover:bg-neutral-700 text-xs font-bold text-neutral-300 transition-colors"
+                >
+                  {isSpectator ? 'Quitter le mode Spectateur' : 'Annuler & Quitter'}
+                </button>
+              </div>
             </div>
           </div>
         )}

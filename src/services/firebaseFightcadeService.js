@@ -362,7 +362,7 @@ class FirebaseFightcadeService {
           try { cb(data); } catch {}
         });
       }
-    } else if (data.type === 'REMOTE_BTN_RELAY') {
+    } else if (data.type === 'REMOTE_BTN_RELAY' || data.type === 'RELAY_INPUT') {
       this.relayInputListener?.(data);
     } else if (data.type === 'SPECTATE_STATE_CHUNK') {
       this._handleSpectateStateChunk(data);

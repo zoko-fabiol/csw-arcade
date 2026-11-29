@@ -214,8 +214,15 @@
     })();
 
     const CDN_DATA = 'https://cdn.emulatorjs.org/stable/data/';
-    // Vérifier strictement que le backend Node /api/emu-cores/* est actif (et renvoie du vrai JSON, jamais index.html SPA)
-    const hasLocalCoreProxyPromise = fetch('/api/emu-cores/reports/fceumm.json')
+    // Vérifier strictement que le backend Node /api/emu-cores/* est actif avec timeout strict 3s (anti-gel 4G)
+    const fetchWithTimeout = (url, opts = {}, timeoutMs = 8000) => {
+      const ctrl = typeof AbortController !== 'undefined' ? new AbortController() : null;
+      const timer = ctrl ? setTimeout(() => ctrl.abort(), timeoutMs) : null;
+      return fetch(url, ctrl ? { ...opts, signal: ctrl.signal } : opts).finally(() => {
+        if (timer) clearTimeout(timer);
+      });
+    };
+    const hasLocalCoreProxyPromise = fetchWithTimeout('/api/emu-cores/reports/fceumm.json', {}, 3000)
       .then(async (r) => {
         if (!r.ok) return false;
         const ct = (r.headers.get('content-type') || '').toLowerCase();
@@ -2776,8 +2783,22 @@
         };
 
         if (!attachHook()) {
+          let hookTries = 0;
           const checkInterval = setInterval(() => {
-            if (attachHook()) clearInterval(checkInterval);
+            hookTries += 1;
+            if (attachHook()) {
+              clearInterval(checkInterval);
+            } else if (hookTries >= 240) {
+              // Sécurité 6s : si le cœur n'expose pas MainLoop, débloquer la synchro au lieu de rester bloqué à l'infini
+              clearInterval(checkInterval);
+              if (!this.localWarmupDone) {
+                this.localWarmupDone = true;
+                this.setSyncWaitMute(false);
+                notifyParent('NETPLAY_EMU_READY', { isHost: netplayPlayerIndex === 0, isSpectator: netplayPlayerIndex === 2 });
+                if (netplayPlayerIndex === 1) notifyParent('NETPLAY_GUEST_READY');
+                notifyParent('NETPLAY_SYNC_COMPLETE', { syncFrame: 0 });
+              }
+            }
           }, 25);
         }
       }
@@ -3693,21 +3714,24 @@
         bootEl.querySelector('span').textContent = `Moteur ${msg.core} (EmulatorJS)…`;
 
         (async () => {
+          try {
           const isFbneo = msg.core === 'fbneo' || msg.core === 'arcade';
           const rawName = msg.filename || msg.fileBlob?.name || (msg.gameUrl ? msg.gameUrl.split('/').pop().split('?')[0] : '') || 'game.zip';
           const targetFilename = decodeURIComponent(rawName);
           const shortKey = targetFilename.replace(/\.[^.]+$/, '').toLowerCase();
 
+          notifyParent('STAGE_STATUS', { status: 'loading', message: 'Préparation ROM & BIOS…' });
           const [romBytes, neogeoBytes] = await Promise.all([
             msg.fileBlob && typeof msg.fileBlob.arrayBuffer === 'function'
               ? msg.fileBlob.arrayBuffer().then((ab) => new Uint8Array(ab)).catch(() => null)
               : Promise.resolve(null),
             isFbneo
-              ? fetch('/roms/neogeo.zip?v=3', { cache: 'no-cache' })
+              ? fetchWithTimeout('/roms/neogeo.zip', { cache: 'default' }, 10000)
                   .then((biosRes) => (biosRes.ok ? biosRes.arrayBuffer().then((ab) => new Uint8Array(ab)) : null))
                   .catch(() => null)
               : Promise.resolve(null),
           ]);
+          notifyParent('STAGE_STATUS', { status: 'loading', message: 'Chargement du cœur WASM…' });
 
           // Intercepteur fetch + XHR pour servir la ROM avec son vrai nom de fichier (indispensable pour FBNeo, MAME et noms avec espaces)
           if (romBytes || neogeoBytes) {
@@ -3946,7 +3970,20 @@
           script.src = `${window.EJS_pathtodata}loader.js`;
           script.onload = () => {
             setTimeout(() => { bootEl.hidden = true; }, 1800);
-            notifyParent('STAGE_STATUS', { status: 'loaded', message: `Moteur ${msg.core} initialisé.` });
+            notifyParent('STAGE_STATUS', { status: 'loaded', message: `Moteur ${msg.core} initialisé…` });
+            // Watchdog mobile/4G : cliquer automatiquement sur le bouton Start EmulatorJS s'il attend un geste caché derrière le sas 2P
+            let autoClickTries = 0;
+            const autoStartTimer = setInterval(() => {
+              autoClickTries += 1;
+              if (emuGameStarted || autoClickTries > 40) {
+                clearInterval(autoStartTimer);
+                return;
+              }
+              try {
+                const startBtn = document.querySelector('.ejs_start_button');
+                if (startBtn) startBtn.click();
+              } catch {}
+            }, 400);
           };
           script.onerror = () => {
             bootEl.querySelector('strong').textContent = 'Impossible de charger le moteur';
@@ -3954,6 +3991,10 @@
             notifyParent('STAGE_STATUS', { status: 'error', message: 'Échec chargement EmulatorJS.' });
           };
           document.head.append(script);
+          } catch (bootErr) {
+            console.error('[CSW Stage] Erreur BOOT_EMU:', bootErr);
+            notifyParent('STAGE_STATUS', { status: 'error', message: 'Erreur démarrage émulateur.' });
+          }
         })();
       }
     });
