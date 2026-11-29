@@ -1,4 +1,4 @@
-const SHELL_CACHE_NAME = 'csw-arcade-shell-v45-direct-p2p-coturn';
+const SHELL_CACHE_NAME = 'csw-arcade-shell-v46-ice-rtt-guard';
 const ENGINE_CACHE_NAME = 'csw-arcade-engine-v8';
 const ROMS_CACHE_NAME = 'csw-arcade-roms-v1';
 

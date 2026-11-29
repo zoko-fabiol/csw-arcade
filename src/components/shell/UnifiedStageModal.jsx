@@ -1813,6 +1813,10 @@ export function UnifiedStageModal({
                 </div>
               </div>
               <div className="flex items-center justify-between text-[10px] font-mono text-neutral-400 px-0.5">
+                <span>Réseau ICE : <strong className="text-cyan-300">{p2pStats?.iceRttMs ?? '?'}ms</strong> ({p2pStats?.icePairLabel || '?'})</span>
+                <span>Lag JS : <strong className={(p2pStats?.loopLagMs || 0) > 80 ? 'text-red-400' : 'text-emerald-300'}>{p2pStats?.loopLagMs ?? 0}ms</strong></span>
+              </div>
+              <div className="flex items-center justify-between text-[10px] font-mono text-neutral-400 px-0.5">
                 <span>Délai : <strong className="text-cyan-300">{p2pStats?.inputDelay ?? inputDelay}f</strong> (rec. {p2pStats?.recommendedDelay ?? 0}f)</span>
                 <span>Moteur : <strong className="text-emerald-300">{p2pStats?.rollbackMode || 'DIRECT'}</strong></span>
               </div>

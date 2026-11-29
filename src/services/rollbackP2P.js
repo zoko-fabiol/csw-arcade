@@ -279,6 +279,7 @@ export class RollbackP2PEngine {
         : 'p2p-direct';
       this.icePathState = resolvedState;
       this.stats.iceRttMs = Math.round((nominatedPair.currentRoundTripTime || 0) * 1000);
+      this._iceRttAt = performance.now();
       this.stats.icePairLabel = `${localCand?.candidateType || '?'}->${remoteCand?.candidateType || '?'}`;
       if (this.udpChannel?.readyState === 'open' || this.stats.p2pState === 'connected' || this.stats.p2pState === 'turn-udp' || this.stats.p2pState === 'turn-vps' || this.stats.p2pState === 'turn-tcp' || this.stats.p2pState === 'p2p-direct') {
         if (this.stats.p2pState !== resolvedState || true) {
@@ -292,6 +293,12 @@ export class RollbackP2PEngine {
   _recordRttSample(rawRttMs) {
     // Ignorer les pics de file d'attente pendant l'envoi du savestate Frame 0 (évite un faux ping de 1200 ms sur 4G)
     if (this.isSendingFrame0 && rawRttMs > 400) return;
+    // Un PONG en retard à cause d'un thread JS saturé (émulateur) n'est PAS de la latence réseau :
+    // on le borne avec le RTT ICE réel mesuré par la pile réseau native (STUN consent), hors boucle JS.
+    const iceRtt = Number(this.stats.iceRttMs || 0);
+    if (iceRtt > 0 && performance.now() - (this._iceRttAt || 0) < 6000 && rawRttMs > iceRtt * 2 + 60) {
+      rawRttMs = iceRtt + Math.min(60, Number(this.stats.loopLagMs || 0));
+    }
     const clamped = Math.max(1, Math.min(2500, Math.round(rawRttMs)));
     this.rttSamples.push(clamped);
     if (this.rttSamples.length > 7) this.rttSamples.shift();
@@ -1124,8 +1131,22 @@ export class RollbackP2PEngine {
 
   startPingLoop() {
     if (this.pingInterval) clearInterval(this.pingInterval);
+    // Diagnostic : mesure le retard de la boucle d'événements JS (émulateur surchargé => faux ping élevé)
+    if (this.lagInterval) clearInterval(this.lagInterval);
+    let lagLast = performance.now();
+    let lagMax = 0;
+    this.lagInterval = setInterval(() => {
+      const now = performance.now();
+      lagMax = Math.max(lagMax, now - lagLast - 250);
+      lagLast = now;
+    }, 250);
+    let tick = 0;
     this.pingInterval = setInterval(() => {
       if (this.destroyed) return;
+      tick += 1;
+      this.stats.loopLagMs = Math.max(0, Math.round(lagMax));
+      lagMax = 0;
+      if (tick % 2 === 0) this._refreshIcePathType();
       if (this.udpChannel?.readyState === 'open') {
         try {
           // Paquet PING binaire ultra-léger de 9 octets (zéro JSON sur UDP)
@@ -1469,6 +1490,8 @@ export class RollbackP2PEngine {
   destroy() {
     this.destroyed = true;
     if (this.pingInterval) clearInterval(this.pingInterval);
+    if (this.lagInterval) clearInterval(this.lagInterval);
+    this.lagInterval = null;
     if (this.iceRestartTimer) clearTimeout(this.iceRestartTimer);
     if (this.connectTimeoutTimer) clearTimeout(this.connectTimeoutTimer);
     if (this.p2pUpgradeRetryTimer) clearTimeout(this.p2pUpgradeRetryTimer);
