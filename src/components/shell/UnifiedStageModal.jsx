@@ -1357,9 +1357,11 @@ export function UnifiedStageModal({
                       ? ' P2P'
                       : p2pStats.p2pState === 'turn-udp'
                         ? ' TURN'
-                        : p2pStats.p2pState === 'edge-relay' || p2pStats.p2pState === 'relay-vps'
-                          ? ' EDGE'
-                          : ''}
+                        : p2pStats.p2pState === 'turn-tcp'
+                          ? ' TURN-TCP'
+                          : p2pStats.p2pState === 'edge-relay' || p2pStats.p2pState === 'relay-vps'
+                            ? ' EDGE'
+                            : ''}
                   </span>
                 )}
                 {spectatorsCount > 0 && (

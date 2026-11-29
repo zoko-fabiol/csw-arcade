@@ -1033,11 +1033,12 @@
         this.remoteConfirmed = new Uint8Array(this.BUFFER_SIZE);
         this.remoteFrameNums = new Int32Array(this.BUFFER_SIZE).fill(-1);
 
-        this.SNAP_RING_SIZE = 16; // Pool fixe de 16 snapshots (~16 Mo max au lieu de 192 Mo -> zéro pause GC)
-        this.SNAP_RING_MASK = 15;
+        this.SNAP_RING_SIZE = 32; // Pool fixe de 32 snapshots : couvre jusqu'à 18f de rollback sans pause GC
+        this.SNAP_RING_MASK = 31;
         this.savestates = new Array(this.SNAP_RING_SIZE);
         this.savestateLengths = new Int32Array(this.SNAP_RING_SIZE);
         this.savestateFrames = new Int32Array(this.SNAP_RING_SIZE).fill(-1);
+        this.stallCooldownUntilMs = 0;
 
         this.localChecksums = new Uint32Array(this.BUFFER_SIZE);
         this.localChecksumFrames = new Int32Array(this.BUFFER_SIZE).fill(-1);
@@ -1709,9 +1710,11 @@
           if (!state) return false;
           const bytes = state instanceof Uint8Array ? state : new Uint8Array(state);
 
-          // SELF-UNSERIALIZE HÔTE (modèle Fightcade 2 / RetroArch Netplay) :
-          // Aligne 100 % des caches internes/RNG/DSP de l'Hôte exactement sur l'état que va charger l'Invité !
-          this.applyStateBytesSync(bytes);
+          // SELF-UNSERIALIZE HÔTE uniquement en mode DIRECT synchrone (évite un écran noir différé sur un cœur LEGACY)
+          if (!this._rbApiChecked) this.initDirectRollbackApi();
+          if (this._unserFn) {
+            this.applyStateBytesSync(bytes);
+          }
 
           if (this.hostReadyTimer) {
             clearInterval(this.hostReadyTimer);
@@ -1936,7 +1939,21 @@
           }
         }
 
-        // Mettre à jour le watermark contigu sans trou (indispensable pour des Zero-Work Snapshots 100 % sûrs)
+        // Mettre à jour le watermark contigu sans trou ; si un trou permanent dépasse la fenêtre de redondance (12f),
+        // combler le trou ancien pour ne JAMAIS provoquer un deadlock permanent à 0.6 FPS !
+        if (this.lastConfirmedRemoteFrame - this.contiguousConfirmedRemoteFrame > 14) {
+          const skipTo = this.lastConfirmedRemoteFrame - 12;
+          for (let gf = this.contiguousConfirmedRemoteFrame + 1; gf <= skipTo; gf++) {
+            const gIdx = gf & this.BUFFER_MASK;
+            if (this.remoteFrameNums[gIdx] !== gf || this.remoteConfirmed[gIdx] !== 1) {
+              const prevIdx = (gf - 1) & this.BUFFER_MASK;
+              this.remoteInputs[gIdx] = gf > 0 && this.remoteFrameNums[prevIdx] === gf - 1 ? this.remoteInputs[prevIdx] : this.lastConfirmedRemoteMask;
+              this.remoteConfirmed[gIdx] = 1;
+              this.remoteFrameNums[gIdx] = gf;
+            }
+          }
+          this.contiguousConfirmedRemoteFrame = skipTo;
+        }
         while (true) {
           const nextC = this.contiguousConfirmedRemoteFrame + 1;
           const cIdx = nextC & this.BUFFER_MASK;
@@ -2589,18 +2606,27 @@
         const smoothedRift = peerActive ? (this.smoothedLocalAdv - this.smoothedRemoteAdv) * 0.5 : 0;
         this.stats.smoothedRift = Math.round(smoothedRift * 10) / 10;
 
-        // 5A. Garde d'horizon Rollback GGPO basée sur la confirmation CONTIGUË (jamais dépasser MAX_ROLLBACK sans paquet)
+        // 5A. Garde d'horizon Rollback GGPO adaptative : jamais bloquer pendant le boot BIOS (< 60f) ni dépasser 250ms (anti-écran noir 4G !)
+        const effectiveHorizon = Math.min(20, Math.max(this.MAX_ROLLBACK, Math.ceil((this.peerPingMs || 30) / 16.67) + 4));
         const unconfirmedFrames = this.currentFrame - this.contiguousConfirmedRemoteFrame;
-        if (peerActive && !isHeavy3dCore(currentCoreName) && this.currentFrame > this.INPUT_DELAY && unconfirmedFrames >= this.MAX_ROLLBACK) {
+        if (
+          peerActive &&
+          !isHeavy3dCore(currentCoreName) &&
+          this.currentFrame >= 60 &&
+          now >= (this.stallCooldownUntilMs || 0) &&
+          unconfirmedFrames >= effectiveHorizon
+        ) {
           if (!this.stallHoldSinceMs) this.stallHoldSinceMs = now;
           this.stallResendCounter = (this.stallResendCounter + 1) % 2;
           if (this.stallResendCounter === 0) {
             this.send0x5APacket(Math.max(0, this.lastScheduledLocalFrame));
           }
-          if (now - this.stallHoldSinceMs < 1500) {
+          if (now - this.stallHoldSinceMs < 250) {
             return;
           }
+          // Après 250 ms max de pause, relâcher pour 600 ms afin que le jeu ne fige JAMAIS sur un écran noir
           this.stallHoldSinceMs = 0;
+          this.stallCooldownUntilMs = now + 600;
         } else {
           this.stallHoldSinceMs = 0;
         }

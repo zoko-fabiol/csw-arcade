@@ -1,4 +1,4 @@
-const SHELL_CACHE_NAME = 'csw-arcade-shell-v43-4g-sync-fix';
+const SHELL_CACHE_NAME = 'csw-arcade-shell-v44-4g-no-deadlock';
 const ENGINE_CACHE_NAME = 'csw-arcade-engine-v8';
 const ROMS_CACHE_NAME = 'csw-arcade-roms-v1';
 

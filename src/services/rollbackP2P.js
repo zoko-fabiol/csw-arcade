@@ -262,18 +262,21 @@ export class RollbackP2PEngine {
       const localCand = report.get(nominatedPair.localCandidateId);
       const remoteCand = report.get(nominatedPair.remoteCandidateId);
       const isRelay = localCand?.candidateType === 'relay' || remoteCand?.candidateType === 'relay';
-      const resolvedState = isRelay ? 'turn-udp' : 'p2p-direct';
+      const relayProto = (localCand?.relayProtocol || localCand?.protocol || remoteCand?.protocol || '').toLowerCase();
+      const resolvedState = isRelay ? (relayProto === 'tcp' || relayProto === 'tls' ? 'turn-tcp' : 'turn-udp') : 'p2p-direct';
       this.icePathState = resolvedState;
-      if (this.udpChannel?.readyState === 'open' || this.stats.p2pState === 'connected' || this.stats.p2pState === 'turn-udp' || this.stats.p2pState === 'p2p-direct') {
+      if (this.udpChannel?.readyState === 'open' || this.stats.p2pState === 'connected' || this.stats.p2pState === 'turn-udp' || this.stats.p2pState === 'turn-tcp' || this.stats.p2pState === 'p2p-direct') {
         if (this.stats.p2pState !== resolvedState) {
           this.stats.p2pState = resolvedState;
-          this.emitStats();
+          this.emitStats(true);
         }
       }
     }).catch(() => {});
   }
 
   _recordRttSample(rawRttMs) {
+    // Ignorer les pics de file d'attente pendant l'envoi du savestate Frame 0 (évite un faux ping de 1200 ms sur 4G)
+    if (this.isSendingFrame0 && rawRttMs > 400) return;
     const clamped = Math.max(1, Math.min(2500, Math.round(rawRttMs)));
     this.rttSamples.push(clamped);
     if (this.rttSamples.length > 7) this.rttSamples.shift();
@@ -420,20 +423,19 @@ export class RollbackP2PEngine {
       }
     }, 7000);
 
-    // Auto-récupération P2P éclair (modèle VoiceBridge : 3.5s puis 9s avec forceRelay TURN si nécessaire)
-    const scheduleP2pRecovery = (delayMs, timerKey, useRelay = false) => {
+    // Laisser ICE (iceTransportPolicy: 'all') négocier P2P Direct ET TURN UDP en parallèle sans jamais forcer 'relay' prématurément !
+    const scheduleP2pRecovery = (delayMs, timerKey) => {
       if (this[timerKey]) clearTimeout(this[timerKey]);
       this[timerKey] = setTimeout(async () => {
         if (this.destroyed || !this.pc) return;
         if (this.udpChannel?.readyState === 'open') return;
         const iceState = this.pc.iceConnectionState;
-        if (iceState === 'connected' || iceState === 'completed') return;
-        if (iceState === 'checking' && !useRelay) return;
-        await this.restartIceConnection({ forceRelay: useRelay });
+        if (iceState === 'checking' || iceState === 'connected' || iceState === 'completed') return;
+        await this.restartIceConnection({ forceRelay: false });
       }, delayMs);
     };
-    scheduleP2pRecovery(3500, 'p2pUpgradeRetryTimer', false);
-    scheduleP2pRecovery(9000, 'p2pSecondRetryTimer', true);
+    scheduleP2pRecovery(7500, 'p2pUpgradeRetryTimer');
+    scheduleP2pRecovery(16000, 'p2pSecondRetryTimer');
 
     this.pc.oniceconnectionstatechange = () => {
       const s = this.pc?.iceConnectionState || 'closed';
@@ -454,12 +456,13 @@ export class RollbackP2PEngine {
       if ((s === 'disconnected' || s === 'failed') && !this.destroyed) {
         if (!this.disconnectedAtMs) this.disconnectedAtMs = performance.now();
         if (this.iceRestartTimer) clearTimeout(this.iceRestartTimer);
-        const restartDelay = s === 'failed' ? 250 : 1200;
+        const restartDelay = s === 'failed' ? 500 : 1500;
         this.iceRestartTimer = setTimeout(() => {
           if (this.destroyed || !this.pc) return;
           const cur = this.pc.iceConnectionState;
           if (cur === 'disconnected' || cur === 'failed') {
-            this.restartIceConnection({ forceRelay: cur === 'failed' });
+            // Relancer ICE en mode 'all' (P2P Direct + TURN UDP) — ne jamais bannir P2P Direct automatiquement !
+            this.restartIceConnection({ forceRelay: false });
           }
         }, restartDelay);
       } else if (s === 'connected' || s === 'completed') {
@@ -1213,9 +1216,11 @@ export class RollbackP2PEngine {
     if (this.reliableChannel?.readyState === 'open') {
       sentOverRtc = true;
       const dc = this.reliableChannel;
-      // Décoder Base64 -> binaire brut (-33% de volume réseau) et streamer par blocs de 32 Ko avec bufferedAmountLowThreshold natif
+      // Décoder Base64 -> binaire brut (-33% de volume réseau) et streamer par blocs de 16 Ko avec VRAIE backpressure anti-bufferbloat 4G !
+      this.isSendingFrame0 = true;
       (async () => {
         try {
+          try { dc.bufferedAmountLowThreshold = 16384; } catch {}
           const isGz = stateBase64.startsWith('GZ:');
           let rawBytes;
           if (isGz) {
@@ -1225,13 +1230,15 @@ export class RollbackP2PEngine {
           } else {
             rawBytes = new TextEncoder().encode(stateBase64);
           }
-          const BIN_CHUNK = 32768;
+          const BIN_CHUNK = 16384;
           const binTotal = Math.max(1, Math.ceil(rawBytes.byteLength / BIN_CHUNK));
           const magic = isGz ? 0xf0 : 0xf1;
 
           for (let i = 0; i < binTotal; i++) {
             if (this.destroyed || this.pendingAckTransferId !== transferId || dc.readyState !== 'open') break;
-            if (dc.bufferedAmount > 65536) {
+            let waitLoops = 0;
+            while (dc.bufferedAmount > 32768 && waitLoops < 20 && !this.destroyed && dc.readyState === 'open') {
+              waitLoops += 1;
               await new Promise((resolve) => {
                 let done = false;
                 const finish = () => {
@@ -1241,7 +1248,7 @@ export class RollbackP2PEngine {
                   resolve();
                 };
                 dc.addEventListener?.('bufferedamountlow', finish);
-                setTimeout(finish, 14);
+                setTimeout(finish, 180);
               });
             }
             const slice = rawBytes.subarray(i * BIN_CHUNK, Math.min(rawBytes.byteLength, (i + 1) * BIN_CHUNK));
@@ -1257,6 +1264,8 @@ export class RollbackP2PEngine {
           }
         } catch {
           this.pendingFrame0State = { stateBase64, syncFrame: cleanSyncFrame, syncGen: cleanGen };
+        } finally {
+          this.isSendingFrame0 = false;
         }
       })();
     } else {
