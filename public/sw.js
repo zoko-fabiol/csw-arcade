@@ -1,4 +1,4 @@
-const SHELL_CACHE_NAME = 'csw-arcade-shell-v40-webrtc-voicegrade';
+const SHELL_CACHE_NAME = 'csw-arcade-shell-v41-zero-stutter';
 const ENGINE_CACHE_NAME = 'csw-arcade-engine-v8';
 const ROMS_CACHE_NAME = 'csw-arcade-roms-v1';
 

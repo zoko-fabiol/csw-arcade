@@ -997,9 +997,11 @@
         this.remoteConfirmed = new Uint8Array(this.BUFFER_SIZE);
         this.remoteFrameNums = new Int32Array(this.BUFFER_SIZE).fill(-1);
 
-        this.savestates = new Array(this.BUFFER_SIZE);
-        this.savestateLengths = new Int32Array(this.BUFFER_SIZE);
-        this.savestateFrames = new Int32Array(this.BUFFER_SIZE).fill(-1);
+        this.SNAP_RING_SIZE = 16; // Pool fixe de 16 snapshots (~16 Mo max au lieu de 192 Mo -> zéro pause GC)
+        this.SNAP_RING_MASK = 15;
+        this.savestates = new Array(this.SNAP_RING_SIZE);
+        this.savestateLengths = new Int32Array(this.SNAP_RING_SIZE);
+        this.savestateFrames = new Int32Array(this.SNAP_RING_SIZE).fill(-1);
 
         this.localChecksums = new Uint32Array(this.BUFFER_SIZE);
         this.localChecksumFrames = new Int32Array(this.BUFFER_SIZE).fill(-1);
@@ -1011,12 +1013,16 @@
         this.incomingQueue = [];
         this.accumulatorMs = 0;
         this.lastTickMs = 0;
+        this.avgDtMs = 16.67;
+        this.frameTimeAccumMs = 0;
+        this.frameTimeSamples = 0;
         this.throttleCounter = 0;
         this.fpsCount = 0;
         this.lastFpsTimer = 0;
 
         this.stats = {
           fps: 60,
+          avgFrameMs: 0,
           currentFrame: 0,
           totalRollbacks: 0,
           lastRollbackDistance: 0,
@@ -1290,7 +1296,7 @@
         if (isHeavy3dCore(currentCoreName) || this.isWasmAsyncifyBusy()) return false;
         if (!this._rbApiChecked) this.initDirectRollbackApi();
 
-        const slot = frame & this.BUFFER_MASK;
+        const slot = frame & this.SNAP_RING_MASK;
         this.gm = this.gm || window.EJS_emulator?.gameManager;
         this.module = this.module || getWasmModule();
         if (this._serFn && this._rbPtr > 0 && this._rbPayloadLen > 0 && this.module?.HEAPU8) {
@@ -1347,7 +1353,7 @@
 
       getLatestSnapshotBytes() {
         const lastFrame = Math.max(0, this.currentFrame - 1);
-        const slot = lastFrame & this.BUFFER_MASK;
+        const slot = lastFrame & this.SNAP_RING_MASK;
         if (this.savestateFrames[slot] === lastFrame && this.savestates[slot] && this.savestateLengths[slot] > 0) {
           return this.savestates[slot].subarray(0, this.savestateLengths[slot]);
         }
@@ -1380,11 +1386,11 @@
         if (!this.gm) return -1;
 
         let targetSnap = frame;
-        if (this.savestateFrames[frame & this.BUFFER_MASK] !== frame) {
+        if (this.savestateFrames[frame & this.SNAP_RING_MASK] !== frame) {
           let found = -1;
           for (let back = 1; back <= 4; back++) {
             const candidate = frame - back;
-            if (candidate >= 0 && this.savestateFrames[candidate & this.BUFFER_MASK] === candidate) {
+            if (candidate >= 0 && this.savestateFrames[candidate & this.SNAP_RING_MASK] === candidate) {
               found = candidate;
               break;
             }
@@ -1392,7 +1398,7 @@
           if (found === -1) return -1;
           targetSnap = found;
         }
-        const slot = targetSnap & this.BUFFER_MASK;
+        const slot = targetSnap & this.SNAP_RING_MASK;
         const len = this.savestateLengths[slot];
         const buf = this.savestates[slot];
         if (!buf || len <= 0) return -1;
@@ -1503,7 +1509,7 @@
           }
         }
         // Fallback universel déterministe : hacher uniquement les zones RAM de jeu (en excluant l'en-tête RASTATE et le scratch audio FM)
-        const slot = frame & this.BUFFER_MASK;
+        const slot = frame & this.SNAP_RING_MASK;
         if (this.savestateFrames[slot] === frame && this.savestates[slot]) {
           const snap = this.savestates[slot];
           const len = this.savestateLengths[slot];
@@ -1900,16 +1906,17 @@
           for (let rf = startFrame; rf < this.currentFrame; rf++) {
             if (this.isWasmAsyncifyBusy()) break;
             const rIdx = rf & this.BUFFER_MASK;
-            // Ne recapturer la snapshot pendant un rollback que pour les frames non confirmées (ou checksums % 30) : -60% CPU !
+            // Ne recapturer la snapshot pendant un rollback que pour les frames non confirmées : -60% CPU !
             if (rf > startFrame) {
+              const sSlot = rf & this.SNAP_RING_MASK;
               const needsSnapshot =
                 rf > this.lastConfirmedRemoteFrame ||
                 rf === this.currentFrame - 1 ||
-                rf % 30 === 0;
-              if (needsSnapshot && (!this.heavySnapshotThrottle || (rf & 1) === 0 || rf % 30 === 0 || rf === this.currentFrame - 1)) {
+                rf % 120 === 0;
+              if (needsSnapshot && (!this.heavySnapshotThrottle || (rf & 1) === 0 || rf % 120 === 0 || rf === this.currentFrame - 1)) {
                 this.captureSnapshot(rf);
               } else {
-                this.savestateFrames[rIdx] = -1;
+                this.savestateFrames[sSlot] = -1;
               }
             }
 
@@ -1995,9 +2002,11 @@
         this.send0x5APacket(targetFrame);
 
         // 4. Résoudre l'input local et distant pour la frame courante `frame`
+        const frameT0 = performance.now();
         const localMask = this.localInputs[rIdx];
         let remoteMask = 0;
-        if (this.remoteFrameNums[rIdx] === frame && this.remoteConfirmed[rIdx] === 1) {
+        const isRemoteConfirmedNow = this.remoteFrameNums[rIdx] === frame && this.remoteConfirmed[rIdx] === 1;
+        if (isRemoteConfirmedNow) {
           remoteMask = this.remoteInputs[rIdx];
         } else {
           remoteMask = this.lastConfirmedRemoteMask;
@@ -2007,8 +2016,10 @@
           this.stats.predictedFramesCount += 1;
         }
 
-        // 5. Capturer l'état avant la frame pour permettre un Rollback exact à la frame près, puis exécuter 1 cycle CPU/Vidéo
-        if (!this.isWasmAsyncifyBusy()) {
+        // 5. ZERO-WORK SNAPSHOT : ne sérialiser la RAM que si la frame est prédite (non confirmée) ou pour spectateur/checksum 120f !
+        // Sur un bon ping (inputs déjà confirmés), 0 sérialisation WASM/sec -> fluidité 60.00 FPS native !
+        const needsSnap = !isRemoteConfirmedNow || this.spectatorsCount > 0 || (frame > 0 && frame % 120 === 0);
+        if (needsSnap && !this.isWasmAsyncifyBusy()) {
           this.captureSnapshot(frame);
         }
 
@@ -2022,9 +2033,10 @@
           this.originalMainLoopFunc();
         }
 
-        // 6. Checksum RAM 68000 (0xCB) toutes les 30 frames (0.5s) : détecte et corrige immédiatement la moindre divergence
-        if (frame > 0 && frame % 30 === 0) {
-          if (this.savestateFrames[rIdx] !== frame && !this.isWasmAsyncifyBusy()) {
+        // 6. Checksum RAM 68000 (0xCB) toutes les 120 frames (2.0s) : 4x moins de CPU, zéro micro-freeze
+        if (frame > 0 && frame % 120 === 0) {
+          const sSlot = frame & this.SNAP_RING_MASK;
+          if (this.savestateFrames[sSlot] !== frame && !this.isWasmAsyncifyBusy()) {
             this.captureSnapshot(frame);
           }
           const csum = this.computeRamChecksum(frame);
@@ -2037,14 +2049,21 @@
           }
         }
 
+        const frameElapsed = performance.now() - frameT0;
+        this.frameTimeAccumMs += frameElapsed;
+        this.frameTimeSamples += 1;
+
         this.currentFrame += 1;
         this.stats.currentFrame = this.currentFrame;
         this.fpsCount += 1;
 
         const now = performance.now();
-        if (now - this.lastFpsTimer >= 500) {
+        if (now - this.lastFpsTimer >= 1000) {
           this.stats.fps = Math.round((this.fpsCount * 1000) / (now - this.lastFpsTimer));
+          this.stats.avgFrameMs = this.frameTimeSamples > 0 ? Math.round((this.frameTimeAccumMs / this.frameTimeSamples) * 10) / 10 : 0;
           this.fpsCount = 0;
+          this.frameTimeAccumMs = 0;
+          this.frameTimeSamples = 0;
           this.lastFpsTimer = now;
           this.stats.frameAdvantage = this.currentFrame - this.remoteFrameAdvancement;
           notifyParent('ROLLBACK_TELEMETRY', { stats: { ...this.stats } });
@@ -2103,7 +2122,7 @@
           this.confirmedWatermark >= 0
         ) {
           const snapFrame = this.confirmedWatermark;
-          const slot = snapFrame & this.BUFFER_MASK;
+          const slot = snapFrame & this.SNAP_RING_MASK;
           if (this.savestateFrames[slot] === snapFrame && this.savestates[slot] && this.savestateLengths[slot] > 0) {
             const bytes = new Uint8Array(this.savestates[slot].subarray(0, this.savestateLengths[slot]));
             const targets = this.pendingSpectatorTargets.splice(0);
@@ -2461,18 +2480,26 @@
           console.log(`[CSW GGPO] Départ simultané P1 <-> P2 (Frame ${releaseFrame}) !`);
         }
 
-        // 4. Horloge fixe 60.00 FPS + Time-Sync GGPO lissé (EMA sans oscillation ni saccade 30 FPS)
+        // 4. Horloge VSync-Locked 60 Hz (zéro beat-stutter sur écran 60 Hz) + accumulateur fractionnaire pur sur 90/120/144 Hz
         const peerActive = this.hasRemotePeer && now - this.lastRemotePacketMs < 3000;
         if (!this.lastTickMs) this.lastTickMs = now;
         const dt = Math.max(0, Math.min(50, now - this.lastTickMs));
         this.lastTickMs = now;
-        this.accumulatorMs = Math.min(this.FRAME_TIME_MS * 2.5, this.accumulatorMs + dt);
-
-        // Tolérance 1.5 ms pour rester verrouillé à 60 Hz sans accumulateur négatif (zéro beat-frequency stutter)
-        if (this.accumulatorMs < this.FRAME_TIME_MS - 1.5) {
-          return;
+        if (dt > 2 && dt < 40) {
+          this.avgDtMs = this.avgDtMs * 0.9 + dt * 0.1;
         }
-        this.accumulatorMs = Math.max(0, this.accumulatorMs - this.FRAME_TIME_MS);
+        const isNative60Hz = this.avgDtMs >= 14.5 && this.avgDtMs <= 18.5;
+        if (isNative60Hz) {
+          // Sur écran 60 Hz natif : exactement 1 frame par tick rAF (ne jamais sauter un tick à 14.8 ms !)
+          this.accumulatorMs = 0;
+        } else {
+          // Sur écran 90/120/144 Hz : accumulateur fractionnaire sans clamp destructif
+          this.accumulatorMs = Math.min(this.FRAME_TIME_MS * 2.2, this.accumulatorMs + dt);
+          if (this.accumulatorMs < this.FRAME_TIME_MS * 0.85) {
+            return;
+          }
+          this.accumulatorMs -= this.FRAME_TIME_MS;
+        }
 
         // 5. Lissage EMA de l'avantage de frame (élimine l'oscillation ping-pong sur le jitter réseau)
         const rawLocalAdv = peerActive ? this.currentFrame - this.remoteFrameAdvancement : 0;

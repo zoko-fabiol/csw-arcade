@@ -247,7 +247,7 @@ export default function App() {
   const [limitModalGame, setLimitModalGame] = useState(null);
   const [incomingChallenge, setIncomingChallenge] = useState(null);
   const [activeMatchSync, setActiveMatchSync] = useState(null);
-  const [p2pStats, setP2pStats] = useState(null);
+  // p2pStats est géré localement dans UnifiedStageModal (zéro re-render de <App /> pendant les matchs)
   const [bootNotice, setBootNotice] = useState('');
   const [remoteActiveSession, setRemoteActiveSession] = useState(null);
   const [dismissedSessionTs, setDismissedSessionTs] = useState(0);
@@ -489,7 +489,6 @@ export default function App() {
       onRenegotiateOffer: (offer) => {
         firebaseFightcadeService.postRenegotiateOffer(challengeId, offer, opponentUid);
       },
-      onStats: (st) => setP2pStats(st),
     });
 
     // Secours WebSocket VPS en cas de filtrage NAT / Box (supporte les paquets binaires GGPO 0x5A/0xCB et les savestates Frame 0)
@@ -797,7 +796,6 @@ export default function App() {
     const vsName = cg.opponentName ? ` vs ${cg.opponentName}` : '';
     p2pEngineRef.current?.destroy();
     p2pEngineRef.current = null;
-    setP2pStats(null);
     launchEntryWithRom(targetEntry, {
       isNetplay: true,
       isHost: false,
@@ -1035,7 +1033,6 @@ export default function App() {
     setRemoteActiveSession(null);
     p2pEngineRef.current?.destroy();
     p2pEngineRef.current = null;
-    setP2pStats(null);
     setStageSession(null);
   };
 
@@ -1796,7 +1793,7 @@ export default function App() {
         session={stageSession}
         settings={settings}
         p2pEngine={p2pEngineRef.current}
-        p2pStats={settings?.netplay?.showHud === false ? null : p2pStats}
+        showNetplayHud={settings?.netplay?.showHud !== false}
         activeChannels={activeChannels}
         voiceState={voiceState}
         onToggleVoiceMute={() => voiceChatService.toggleMute()}

@@ -302,14 +302,7 @@ export class RollbackP2PEngine {
     this.stats.pingMs = this.smoothedRttMs;
     this.stats.jitterMs = this.jitterMs;
     this.stats.recommendedDelay = stabilizedRec;
-
-    // Auto-stabilisation douce avec hystérésis de 6s pour absorber les pics sans osciller
-    const now = performance.now();
-    if (stabilizedRec !== this.inputDelay && now - this.lastAutoDelayAdjustMs > 6000 && this.rttSamples.length >= 4) {
-      this.lastAutoDelayAdjustMs = now;
-      this.inputDelay = stabilizedRec;
-      this.stats.inputDelay = stabilizedRec;
-    }
+    // Ne JAMAIS muter this.inputDelay en plein match (casse l'alignement des frames déjà planifiées et crée des faux rollbacks)
     this.emitStats();
   }
 
@@ -320,13 +313,35 @@ export class RollbackP2PEngine {
   }
 
   setInputDelay(delay) {
-    this.inputDelay = Math.min(4, Math.max(0, Number(delay) || 0));
+    this.inputDelay = Math.min(6, Math.max(0, Number(delay) || 0));
     this.stats.inputDelay = this.inputDelay;
-    this.emitStats();
+    this.emitStats(true);
   }
 
-  emitStats() {
-    this.onStats?.({ ...this.stats });
+  subscribeStats(cb) {
+    if (!this.statsListeners) this.statsListeners = new Set();
+    if (typeof cb === 'function') {
+      this.statsListeners.add(cb);
+      cb({ ...this.stats });
+    }
+    return () => this.statsListeners?.delete(cb);
+  }
+
+  emitStats(force = false) {
+    const now = performance.now();
+    const stateChanged = this._lastEmittedP2pState !== this.stats.p2pState;
+    if (!force && !stateChanged && this._lastStatsEmitMs && now - this._lastStatsEmitMs < 950) {
+      return;
+    }
+    this._lastStatsEmitMs = now;
+    this._lastEmittedP2pState = this.stats.p2pState;
+    const snap = { ...this.stats };
+    this.onStats?.(snap);
+    if (this.statsListeners) {
+      for (const cb of this.statsListeners) {
+        try { cb(snap); } catch {}
+      }
+    }
   }
 
   /**
@@ -824,6 +839,9 @@ export class RollbackP2PEngine {
     if (typeof emuStats.currentFrame === 'number') {
       this.stats.currentFrame = emuStats.currentFrame;
     }
+    if (typeof emuStats.avgFrameMs === 'number') {
+      this.stats.avgFrameMs = emuStats.avgFrameMs;
+    }
     if (emuStats.syncStatus) {
       this.stats.syncStatus = emuStats.syncStatus;
     }
@@ -1068,13 +1086,15 @@ export class RollbackP2PEngine {
           pView.setUint8(0, PACKET_PING_BIN);
           pView.setFloat64(1, performance.now(), false);
           this.udpChannel.send(pBuf);
-          // Keepalive bitmask pour éviter toute touche bloquée même après perte UDP isolée
-          const buf = new ArrayBuffer(7);
-          const view = new DataView(buf);
-          view.setUint8(0, PACKET_BTN_MASK_SYNC);
-          view.setUint32(1, this.inputSeq, false);
-          view.setUint16(5, this.localBtnMask & 0xffff, false);
-          this.udpChannel.send(buf);
+          // Keepalive bitmask uniquement si le canal GGPO direct (0x5A @ 60 Hz) n'est pas actif
+          if (!this.directPort) {
+            const buf = new ArrayBuffer(7);
+            const view = new DataView(buf);
+            view.setUint8(0, PACKET_BTN_MASK_SYNC);
+            view.setUint32(1, this.inputSeq, false);
+            view.setUint16(5, this.localBtnMask & 0xffff, false);
+            this.udpChannel.send(buf);
+          }
         } catch {
           /* noop */
         }

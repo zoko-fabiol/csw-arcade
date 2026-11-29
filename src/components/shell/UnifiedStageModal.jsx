@@ -32,7 +32,7 @@ export function UnifiedStageModal({
   session,
   settings,
   p2pEngine = null,
-  p2pStats = null,
+  showNetplayHud = true,
   activeChannels = [],
   incomingChallenge = null,
   onRespondChallenge,
@@ -80,7 +80,17 @@ export function UnifiedStageModal({
   const sessionActivityLoggedRef = useRef(false);
   const [savedState, setSavedState] = useState(null);
   const [savedSlots, setSavedSlots] = useState([]);
-  const [inputDelay, setInputDelay] = useState(p2pStats?.inputDelay ?? settings?.netplay?.inputDelay ?? 1);
+  const [localP2pStats, setLocalP2pStats] = useState(null);
+  const p2pStats = showNetplayHud ? localP2pStats : null;
+  const [inputDelay, setInputDelay] = useState(settings?.netplay?.inputDelay ?? 2);
+
+  useEffect(() => {
+    if (!session?.isNetplay || !p2pEngine?.subscribeStats) {
+      setLocalP2pStats(null);
+      return undefined;
+    }
+    return p2pEngine.subscribeStats((st) => setLocalP2pStats(st));
+  }, [session?.isNetplay, p2pEngine]);
   const [autoHealSync, setAutoHealSync] = useState(true);
   const [touchPadVisible, setTouchPadVisible] = useState(() => detectDefaultTouchPad());
   const [netplayPanelOpen, setNetplayPanelOpen] = useState(false);
@@ -130,20 +140,14 @@ export function UnifiedStageModal({
   useEffect(() => {
     if (!session?.isNetplay || !iframeRef.current?.contentWindow) return;
     try {
-      if (typeof p2pStats?.pingMs === 'number' && p2pStats.pingMs > 0) {
+      if (typeof localP2pStats?.pingMs === 'number' && localP2pStats.pingMs > 0) {
         iframeRef.current.contentWindow.postMessage(
-          { type: 'SET_PEER_PING', pingMs: p2pStats.pingMs },
-          window.location.origin
-        );
-      }
-      if (typeof p2pStats?.inputDelay === 'number' && p2pStats.inputDelay >= 0) {
-        iframeRef.current.contentWindow.postMessage(
-          { type: 'SET_GGPO_OPTIONS', inputDelay: p2pStats.inputDelay },
+          { type: 'SET_PEER_PING', pingMs: localP2pStats.pingMs },
           window.location.origin
         );
       }
     } catch {}
-  }, [session?.isNetplay, p2pStats?.pingMs, p2pStats?.inputDelay]);
+  }, [session?.isNetplay, localP2pStats?.pingMs]);
 
   const getMyDisplayName = () =>
     userProfileRef.current?.displayName ||
@@ -1757,9 +1761,9 @@ export function UnifiedStageModal({
                   </div>
                 </div>
                 <div className="p-2 rounded-lg bg-neutral-950 border border-neutral-800">
-                  <div className="text-[9px] font-mono text-neutral-400">DÉLAI / FRAME</div>
+                  <div className="text-[9px] font-mono text-neutral-400">CPU / DÉLAI</div>
                   <div className="text-xs font-mono font-black text-amber-300">
-                    {p2pStats?.inputDelay ?? 2}f · #{p2pStats?.currentFrame ?? 0}
+                    {p2pStats?.avgFrameMs ? `${p2pStats.avgFrameMs}ms` : `${p2pStats?.currentFrame ?? 0}f`} · {p2pStats?.inputDelay ?? 2}f
                   </div>
                 </div>
               </div>
