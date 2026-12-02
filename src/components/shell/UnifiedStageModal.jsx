@@ -146,14 +146,8 @@ export function UnifiedStageModal({
           window.location.origin
         );
       }
-      if (typeof localP2pStats?.recommendedDelay === 'number' && !localP2pStats?.currentFrame) {
-        iframeRef.current.contentWindow.postMessage(
-          { type: 'SET_GGPO_OPTIONS', inputDelay: localP2pStats.inputDelay, manual: false },
-          window.location.origin
-        );
-      }
     } catch {}
-  }, [session?.isNetplay, localP2pStats?.pingMs, localP2pStats?.inputDelay]);
+  }, [session?.isNetplay, localP2pStats?.pingMs]);
 
   const getMyDisplayName = () =>
     userProfileRef.current?.displayName ||
@@ -1361,17 +1355,17 @@ export function UnifiedStageModal({
                     {ping}ms
                     {p2pStats.p2pState === 'p2p-direct'
                       ? ' P2P'
-                      : p2pStats.p2pState === 'turn-vps'
-                        ? ' TURN-VPS'
-                        : p2pStats.p2pState === 'cf-edge-bin'
-                          ? ' CF-EDGE'
-                        : p2pStats.p2pState === 'turn-udp'
-                          ? ' TURN-CF'
-                        : p2pStats.p2pState === 'turn-tcp'
-                          ? ' TURN-TCP'
-                          : p2pStats.p2pState === 'edge-relay' || p2pStats.p2pState === 'relay-vps'
-                            ? ' EDGE'
-                            : ''}
+                      : p2pStats.activePath === 'cf-match' || p2pStats.p2pState === 'cf-edge-bin'
+                        ? ' CF-EDGE'
+                        : p2pStats.p2pState === 'turn-vps'
+                          ? ' TURN-VPS'
+                          : p2pStats.p2pState === 'turn-udp'
+                            ? ' TURN-CF'
+                            : p2pStats.p2pState === 'turn-tcp'
+                              ? ' TURN-TCP'
+                              : p2pStats.p2pState === 'edge-relay' || p2pStats.p2pState === 'relay-vps'
+                                ? ' EDGE'
+                                : ''}
                   </span>
                 )}
                 {spectatorsCount > 0 && (

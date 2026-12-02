@@ -528,7 +528,7 @@ export default function App() {
         if (msg?.syncType) engine.handleRelayData(msg);
       },
       onOpen: () => {
-        engine._syncPathStatuses?.();
+        engine.onMatchEdgeReady?.();
       },
     });
     engine.addCleanup(() => {

@@ -830,7 +830,7 @@ export class RollbackP2PEngine {
           /* noop */
         }
       }
-      if (this.pendingFrame0State) {
+      if (this.pendingFrame0State && !this._activeFrame0Transport) {
         const { stateBase64, syncFrame, syncGen } = this.pendingFrame0State;
         this.pendingFrame0State = null;
         this.sendFrame0State(stateBase64, syncFrame, syncGen || 0);
@@ -852,6 +852,8 @@ export class RollbackP2PEngine {
         } else if (msg.type === 'EMU_READY') {
           this.onPeerEmuReady?.(Boolean(msg.isHost));
         } else if (msg.type === 'FRAME0_ACK') {
+          this.pendingFrame0State = null;
+          this.pendingAckTransferId = null;
           if (this.frame0FallbackTimer) {
             clearTimeout(this.frame0FallbackTimer);
             this.frame0FallbackTimer = null;
@@ -1005,6 +1007,18 @@ export class RollbackP2PEngine {
       return Boolean(this.onMatchEdgeSendBinary(pBuf));
     }
     return false;
+  }
+
+  onMatchEdgeReady() {
+    if (this.destroyed) return;
+    this._syncPathStatuses();
+    try { this._sendBinaryPing('cf-match'); } catch {}
+    if (this.onRelayButtonFallback) {
+      try { this.onRelayButtonFallback({ syncType: 'PING', t: performance.now(), preferredTransport: 'vps' }); } catch {}
+    }
+    if (!this.pingInterval) {
+      this.startPingLoop();
+    }
   }
 
   handleMatchEdgeBinary(buffer) {
@@ -1195,6 +1209,8 @@ export class RollbackP2PEngine {
       return;
     }
     if (data.syncType === 'FRAME0_ACK') {
+      this.pendingFrame0State = null;
+      this.pendingAckTransferId = null;
       if (this.frame0FallbackTimer) {
         clearTimeout(this.frame0FallbackTimer);
         this.frame0FallbackTimer = null;
@@ -1576,6 +1592,8 @@ export class RollbackP2PEngine {
     if (magic === 0x5a || magic === 0x5d || magic === 0x5b || magic === 0x5c || magic === 0xcb || magic === 0xcc) {
       if (magic === 0x5b && buffer.byteLength >= 5) {
         const ackFrame = view.getUint32(1, false);
+        this.pendingFrame0State = null;
+        this.pendingAckTransferId = null;
         if (this.frame0FallbackTimer) {
           clearTimeout(this.frame0FallbackTimer);
           this.frame0FallbackTimer = null;

@@ -704,7 +704,23 @@ class FirebaseFightcadeService {
       sock.onmessage = (event) => {
         try {
           const data = JSON.parse(event.data);
-          if (data?.type === 'REMOTE_BTN_RELAY' || data?.type === 'RELAY_INPUT') this.relayInputListener?.(data);
+          if (data?.type === 'REMOTE_BTN_RELAY' || data?.type === 'RELAY_INPUT') {
+            this.relayInputListener?.(data);
+          } else if (data?.type === 'RTC_SIGNAL' && data.challengeId) {
+            const listeners = this.rtcSignalListeners.get(data.challengeId);
+            listeners?.forEach((cb) => {
+              try { cb(data); } catch {}
+            });
+          } else if (
+            data?.type === 'MATCH_SYNC_UPDATE' ||
+            data?.type === 'MATCH_COUNTDOWN_START' ||
+            data?.type === 'MATCH_CANCELLED'
+          ) {
+            const listeners = this.matchSyncListeners.get(data.challengeId);
+            listeners?.forEach((cb) => {
+              try { cb(data); } catch {}
+            });
+          }
         } catch {}
       };
       const retry = () => {
