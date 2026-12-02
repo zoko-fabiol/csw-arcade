@@ -2746,9 +2746,13 @@ export function setupNetplayHub(server) {
     return 'europe';
   };
 
-  const computeRegionalNetplayProfile = (r1, r2, rttMs = 0) => {
-    const c1 = normalizeContinent(r1);
-    const c2 = normalizeContinent(r2);
+  const computeRegionalNetplayProfile = (r1, r2, rttMs = 0, cc1 = '', cc2 = '') => {
+    const cleanCc1 = String(cc1 || r1 || '').trim().toUpperCase().slice(0, 3);
+    const cleanCc2 = String(cc2 || r2 || '').trim().toUpperCase().slice(0, 3);
+    const sameCountry = Boolean(cleanCc1.length === 2 && cleanCc1 === cleanCc2);
+    const isLan = cleanCc1 === 'LAN' || cleanCc2 === 'LAN';
+    const c1 = normalizeContinent(cleanCc1 || r1);
+    const c2 = normalizeContinent(cleanCc2 || r2);
     const pair = [c1, c2].sort().join(':');
     const adjacentPairs = new Set([
       'africa:europe',
@@ -2760,23 +2764,42 @@ export function setupNetplayHub(server) {
 
     let tier = 'long_distance';
     let label = 'Intercontinental';
+    let routingMode = 'cross_country';
     let minDelay = 2;
-    let recommendedDelay = 3;
+    let recommendedDelay = rttMs > 170 ? 4 : 3;
     let jitterMarginMs = 28;
     let ewmaAlpha = 0.2;
 
-    if (c1 === c2) {
+    if (isLan) {
+      tier = 'lan';
+      label = 'LAN / Local';
+      routingMode = 'same_country';
+      minDelay = 0;
+      recommendedDelay = 0;
+      jitterMarginMs = 5;
+      ewmaAlpha = 0.35;
+    } else if (sameCountry) {
+      tier = 'same_country';
+      label = `Même pays (${cleanCc1})`;
+      routingMode = 'same_country';
+      minDelay = 0;
+      recommendedDelay = rttMs <= 28 ? 0 : rttMs <= 65 ? 1 : rttMs <= 115 ? 2 : 3;
+      jitterMarginMs = 10;
+      ewmaAlpha = 0.3;
+    } else if (c1 === c2) {
       tier = 'same_continent';
       label = 'Même continent';
+      routingMode = 'cross_country';
       minDelay = 1;
-      recommendedDelay = rttMs > 75 ? 2 : 1;
-      jitterMarginMs = 12;
+      recommendedDelay = rttMs > 115 ? 3 : rttMs > 65 ? 2 : 1;
+      jitterMarginMs = 14;
       ewmaAlpha = 0.25;
     } else if (adjacentPairs.has(pair)) {
       tier = 'adjacent_continent';
       label = 'Continents voisins';
+      routingMode = 'cross_country';
       minDelay = 2;
-      recommendedDelay = rttMs > 140 ? 3 : 2;
+      recommendedDelay = rttMs > 170 ? 4 : rttMs > 115 ? 3 : 2;
       jitterMarginMs = 20;
       ewmaAlpha = 0.22;
     } else if (rttMs > 200) {
@@ -2786,6 +2809,10 @@ export function setupNetplayHub(server) {
     return {
       c1,
       c2,
+      countryCode1: cleanCc1 || null,
+      countryCode2: cleanCc2 || null,
+      sameCountry: sameCountry || isLan,
+      routingMode,
       tier,
       label,
       minDelay,
@@ -2806,8 +2833,10 @@ export function setupNetplayHub(server) {
     const reqUrl = new URL(req.url, 'http://localhost:3003');
     const r1 = reqUrl.searchParams.get('r1') || 'europe';
     const r2 = reqUrl.searchParams.get('r2') || r1;
+    const cc1 = reqUrl.searchParams.get('cc1') || '';
+    const cc2 = reqUrl.searchParams.get('cc2') || '';
     const rtt = Number(reqUrl.searchParams.get('rtt') || 0);
-    const profile = computeRegionalNetplayProfile(r1, r2, rtt);
+    const profile = computeRegionalNetplayProfile(r1, r2, rtt, cc1, cc2);
     res.statusCode = 200;
     res.end(JSON.stringify({ ok: true, profile }));
   });

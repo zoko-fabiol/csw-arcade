@@ -511,6 +511,12 @@ class VoiceChatService {
     if (typeof window === 'undefined') return;
     if (this.boundKeyDown) window.removeEventListener('keydown', this.boundKeyDown);
     if (this.boundKeyUp) window.removeEventListener('keyup', this.boundKeyUp);
+    if (this._handoverBound && typeof window !== 'undefined') {
+      window.removeEventListener('online', this._handoverBound);
+      try { navigator.connection?.removeEventListener?.('change', this._handoverBound); } catch {}
+    }
+    clearTimeout(this._handoverTimer);
+    this._handoverBound = null;
     this.boundKeyDown = null;
     this.boundKeyUp = null;
 
@@ -845,12 +851,34 @@ class VoiceChatService {
     };
     pc.onconnectionstatechange = updateConn;
     pc.oniceconnectionstatechange = updateConn;
+    this._ensureNetworkHandoverListener();
 
     if (initiate) {
       this.sendOffer(peerUid, entry);
     }
 
     return entry;
+  }
+
+  _ensureNetworkHandoverListener() {
+    if (typeof window === 'undefined' || this._handoverBound) return;
+    this._handoverBound = () => {
+      if (this._handoverTimer) clearTimeout(this._handoverTimer);
+      this._handoverTimer = setTimeout(() => {
+        if (!this.state.roomId) return;
+        for (const [peerUid, entry] of this.peers.entries()) {
+          if (!entry?.pc) continue;
+          if (!entry.polite) {
+            try { entry.pc.restartIce?.(); } catch {}
+            this.sendOffer(peerUid, entry, { iceRestart: true });
+          } else {
+            this.sendWs({ type: 'webrtc_signal', toUid: peerUid, signal: { type: 'renegotiate_request' } });
+          }
+        }
+      }, 450);
+    };
+    window.addEventListener('online', this._handoverBound);
+    try { navigator.connection?.addEventListener?.('change', this._handoverBound); } catch {}
   }
 
   async handleWebRtcSignal(fromUid, signal) {
@@ -930,6 +958,12 @@ class VoiceChatService {
     this.lastSpeakingSent = false;
     if (this.boundKeyDown) window.removeEventListener('keydown', this.boundKeyDown);
     if (this.boundKeyUp) window.removeEventListener('keyup', this.boundKeyUp);
+    if (this._handoverBound && typeof window !== 'undefined') {
+      window.removeEventListener('online', this._handoverBound);
+      try { navigator.connection?.removeEventListener?.('change', this._handoverBound); } catch {}
+    }
+    clearTimeout(this._handoverTimer);
+    this._handoverBound = null;
     this.boundKeyDown = null;
     this.boundKeyUp = null;
 

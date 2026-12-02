@@ -1048,6 +1048,7 @@
         this.lastHostResyncMs = 0;
 
         this.incomingQueue = [];
+        this.seen0x5AKeys = new Set();
         this.accumulatorMs = 0;
         this.lastTickMs = 0;
         this.avgDtMs = 16.67;
@@ -1164,6 +1165,7 @@
         this.incomingQueue = [];
         this.pendingHostChecksums.clear();
         this.desyncStreak = 0;
+        this.seen0x5AKeys?.clear();
 
         this.localInputs.fill(0);
         this.localFrameNums.fill(-1);
@@ -1417,8 +1419,12 @@
 
       autoCalibrateDelayFromPing(pingMs) {
         this.peerPingMs = Math.max(1, Number(pingMs) || 30);
+        // Autoriser MAX_ROLLBACK=12 (200ms) en intercontinental uniquement si serialization C directe active
+        if (this._serFn && this.peerPingMs > 150) {
+          this.MAX_ROLLBACK = 12;
+        }
         // Courbe Fightcade 2 : verrouillée AVANT Frame 0 (jamais de mutation en plein match)
-        if (this.manualInputDelay || this.currentFrame > 0) return;
+        if (this.manualInputDelay || this.currentFrame > 0 || this.initialFrame0Sent) return;
         const suggested =
           this.peerPingMs <= 28 ? 0 :
           this.peerPingMs <= 65 ? 1 :
@@ -1852,7 +1858,17 @@
           if (pktGen !== null && this.syncGen > 0 && pktGen !== this.syncGen) {
             return;
           }
+          const pktSeq = view.getUint16(1, false);
           const targetFrame = view.getUint32(3, false);
+          if (this.seen0x5AKeys) {
+            const dedupeKey = `${pktGen ?? 0}:${pktSeq}:${targetFrame}`;
+            if (this.seen0x5AKeys.has(dedupeKey)) return;
+            this.seen0x5AKeys.add(dedupeKey);
+            if (this.seen0x5AKeys.size > 96) {
+              const firstKey = this.seen0x5AKeys.values().next().value;
+              this.seen0x5AKeys.delete(firstKey);
+            }
+          }
           const count = view.byteLength >= 31 ? 12 : (view.byteLength >= 23 ? 8 : 4);
           const inputs = [];
           for (let k = count - 1; k >= 0; k--) {

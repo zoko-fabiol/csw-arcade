@@ -172,16 +172,31 @@ export class P2pLobbyProbe {
       samples: [],
       pendingCands: [],
       hasRemote: false,
+      isDirect: null,
       pingTimers: [],
       timer: setTimeout(() => this._finishAndCleanup(peerUid), PROBE_TIMEOUT_MS),
     };
     pc.onicecandidate = (e) => {
-      if (e.candidate) {
-        this.sendProbeSignal(peerUid, 'ice', e.candidate.toJSON());
+      if (!e.candidate) return;
+      const json = e.candidate.toJSON();
+      const text = String(json.candidate || '');
+      const isRelay = / typ relay/.test(text);
+      if (!isRelay) {
+        this.sendProbeSignal(peerUid, 'ice', json);
+        return;
       }
+      // Laisser 1.3s de priorité au P2P direct avant d'envoyer les candidats TURN dans la sonde du salon
+      setTimeout(() => {
+        if (this.activeProbes.get(peerUid) !== session) return;
+        const st = pc.iceConnectionState;
+        if (st === 'connected' || st === 'completed' || session.dc?.readyState === 'open') return;
+        this.sendProbeSignal(peerUid, 'ice', json);
+      }, 1300);
     };
     pc.oniceconnectionstatechange = () => {
-      if (pc.iceConnectionState === 'failed' || pc.iceConnectionState === 'closed') {
+      if (pc.iceConnectionState === 'connected' || pc.iceConnectionState === 'completed') {
+        this._detectDirectPath(session);
+      } else if (pc.iceConnectionState === 'failed' || pc.iceConnectionState === 'closed') {
         this._cleanupProbe(peerUid);
       }
     };
@@ -189,9 +204,28 @@ export class P2pLobbyProbe {
     return session;
   }
 
+  _detectDirectPath(session) {
+    if (!session?.pc || typeof session.pc.getStats !== 'function') return Promise.resolve(false);
+    return session.pc.getStats().then((report) => {
+      let nominated = null;
+      report.forEach((stat) => {
+        if (stat.type === 'candidate-pair' && stat.state === 'succeeded' && stat.nominated) {
+          nominated = stat;
+        }
+      });
+      if (!nominated) return false;
+      const lc = report.get(nominated.localCandidateId);
+      const rc = report.get(nominated.remoteCandidateId);
+      const isRelay = lc?.candidateType === 'relay' || rc?.candidateType === 'relay';
+      session.isDirect = !isRelay;
+      return session.isDirect;
+    }).catch(() => false);
+  }
+
   _attachDataChannel(peerUid, session, dc) {
     session.dc = dc;
     dc.onopen = () => {
+      this._detectDirectPath(session);
       // Prolonger proprement la fenêtre dès l'ouverture du DataChannel direct et envoyer le 1er ping à 0ms
       if (session.timer) clearTimeout(session.timer);
       session.timer = setTimeout(() => this._finishAndCleanup(peerUid), 2200);
@@ -225,8 +259,9 @@ export class P2pLobbyProbe {
           session.samples.push(rtt);
           const best = trimmedLowRtt(session.samples);
           if (best !== null) {
-            this.cache.set(peerUid, { ms: best, measuredAt: Date.now() });
-            this.onDirectPingMeasured?.(peerUid, best);
+            const directFlag = session.isDirect === true;
+            this.cache.set(peerUid, { ms: best, direct: directFlag, measuredAt: Date.now() });
+            this.onDirectPingMeasured?.(peerUid, best, { direct: directFlag });
           }
         }
       }
@@ -248,8 +283,9 @@ export class P2pLobbyProbe {
     if (session && session.samples.length > 0) {
       const best = trimmedLowRtt(session.samples);
       if (best !== null) {
-        this.cache.set(peerUid, { ms: best, measuredAt: Date.now() });
-        this.onDirectPingMeasured?.(peerUid, best);
+        const directFlag = session.isDirect === true;
+        this.cache.set(peerUid, { ms: best, direct: directFlag, measuredAt: Date.now() });
+        this.onDirectPingMeasured?.(peerUid, best, { direct: directFlag });
       }
     }
     this._cleanupProbe(peerUid);

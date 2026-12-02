@@ -44,7 +44,11 @@ export async function buildVpsTurnEntry(env, nowSec = Math.floor(Date.now() / 10
   const sig = new Uint8Array(await crypto.subtle.sign('HMAC', key, enc.encode(username)));
   let bin = '';
   for (const b of sig) bin += String.fromCharCode(b);
-  return { urls: [`turn:${VPS_TURN_HOST}?transport=udp`], username, credential: btoa(bin) };
+  return {
+    urls: [`turn:${VPS_TURN_HOST}?transport=udp`, `turn:${VPS_TURN_HOST}?transport=tcp`],
+    username,
+    credential: btoa(bin),
+  };
 }
 
 const isTurnEntry = (e) => (Array.isArray(e.urls) ? e.urls : [e.urls]).some((u) => String(u).startsWith('turn'));

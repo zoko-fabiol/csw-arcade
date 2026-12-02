@@ -38,6 +38,22 @@ export default {
       );
     }
 
+    if (url.pathname === '/api/geo') {
+      const cf = request.cf || {};
+      const countryCode = cf.country ? String(cf.country).toUpperCase().slice(0, 2) : null;
+      return Response.json(
+        {
+          ok: Boolean(countryCode),
+          countryCode,
+          countryName: cf.country || '',
+          city: cf.city || '',
+          continent: cf.continent || '',
+          edge: true,
+        },
+        { headers: { ...cors, 'Cache-Control': 'no-store' } }
+      );
+    }
+
     if (url.pathname === '/api/turn-credentials') {
       return handleTurnCredentialsRequest(env, cors);
     }

@@ -99,6 +99,9 @@ export function MatchSyncModal({
     }
 
     if (isHost || isDropInGuest) {
+      if (opponentUid) {
+        firebaseFightcadeService.probePeersPing([opponentUid]);
+      }
       if (challenge.status === 'accepted') {
         setPhase('syncing');
         if (isDropInGuest) {
@@ -122,7 +125,10 @@ export function MatchSyncModal({
         }, 1000);
       }
     } else {
-      // Pour l'invité qui a accepté le défi
+      // Pour l'invité qui a accepté le défi : pré-sonder la latence P2P dès l'entrée dans la salle d'attente
+      if (opponentUid) {
+        firebaseFightcadeService.probePeersPing([opponentUid]);
+      }
       setPhase('syncing');
     }
 

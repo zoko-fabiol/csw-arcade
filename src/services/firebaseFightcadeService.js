@@ -113,23 +113,29 @@ class FirebaseFightcadeService {
     this.peerPingSentAt = new Map();
     this.peerPingListeners = new Set();
     this._pendingProbeUids = new Set();
+    this.knownUserCountries = new Map(); // uid -> countryCode (ex: 'CM', 'FR', 'CA')
+    this.matchSocket = null;
+    this.matchSocketId = null;
 
-    // Sonde P2P WebRTC directe dans le salon (façon Fightcade 2 : mesure Douala <-> Douala sans détour par l'Europe)
+    // Sonde P2P WebRTC directe dans le salon (façon Fightcade 2 : mesure réelle sans faux label P2P si TURN)
     this.p2pProbe = new P2pLobbyProbe({
       getMyUid: () => this.identity?.uid,
       sendProbeSignal: (targetUid, signalType, payload) => {
         this.sendWs({ type: 'PROBE_SIGNAL', targetUid, signalType, payload });
       },
-      onDirectPingMeasured: (peerUid, ms) => {
-        this.peerPings.set(peerUid, { ms, direct: true, samples: [ms] });
+      onDirectPingMeasured: (peerUid, ms, meta = {}) => {
+        const isDirect = Boolean(meta?.direct);
+        this.peerPings.set(peerUid, { ms, direct: isDirect, samples: [ms] });
         this._emitPeerPings();
       },
     });
 
-    // Détection automatique du pays réel via le VPS (/api/geo)
+    // Détection automatique du pays réel via Cloudflare Edge (/api/geo sur Worker) ou VPS en repli
     if (typeof window !== 'undefined' && typeof fetch === 'function') {
+      const cfGeoUrl = 'https://csw-arcade-signaling.clausephwandji044.workers.dev/api/geo';
       fetch('/api/geo')
         .then((r) => (r.ok ? r.json() : null))
+        .then((geo) => (geo?.ok && geo.countryCode ? geo : fetch(cfGeoUrl).then((r) => (r.ok ? r.json() : null)).catch(() => null)))
         .then((geo) => {
           if (geo?.ok && geo.countryCode) {
             this.detectedGeo = {
@@ -137,6 +143,9 @@ class FirebaseFightcadeService {
               countryName: geo.countryName || '',
               city: geo.city || '',
             };
+            if (this.identity?.uid) {
+              this.knownUserCountries.set(this.identity.uid, geo.countryCode);
+            }
             this.refreshAllPresences();
           }
         })
@@ -339,6 +348,10 @@ class FirebaseFightcadeService {
     }
 
     if (data.type === 'INCOMING_CHALLENGE' && data.challenge) {
+      if (data.challenge.fromUid && (data.challenge.fromCountryCode || data.challenge.fromRegion)) {
+        const cc = data.challenge.fromCountryCode || (String(data.challenge.fromRegion).length <= 3 ? data.challenge.fromRegion : null);
+        if (cc) this.knownUserCountries.set(data.challenge.fromUid, String(cc).toUpperCase());
+      }
       if (data.challenge.fromUid !== this.identity.uid) {
         this.incomingChallengeListeners.forEach((cb) => {
           try { cb([data.challenge]); } catch {}
@@ -536,12 +549,139 @@ class FirebaseFightcadeService {
     };
   }
 
+  getMyCountryCode() {
+    if (this.detectedGeo?.countryCode) return String(this.detectedGeo.countryCode).toUpperCase();
+    const r = String(this.identity?.region || '').trim().toUpperCase();
+    return r.length === 2 || r === 'LAN' ? r : null;
+  }
+
+  getPeerCountryCode(uid) {
+    return uid ? this.knownUserCountries.get(uid) || null : null;
+  }
+
+  getCachedPeerPing(uid) {
+    if (!uid) return null;
+    const entry = this.peerPings.get(uid);
+    return (typeof entry?.ms === 'number' ? entry.ms : null) || this.p2pProbe?.getCachedPing(uid) || null;
+  }
+
   sendRelayInput(targetUid, payload = {}) {
-    const msg = { type: 'RELAY_INPUT', targetUid, ...payload };
+    const { preferredTransport, ...cleanPayload } = payload || {};
+    const msg = { type: 'RELAY_INPUT', targetUid, ...cleanPayload };
+    const isCriticalControl =
+      cleanPayload.syncType === 'NETPLAY_EVENT' ||
+      cleanPayload.syncType === 'EMU_READY' ||
+      cleanPayload.syncType === 'GUEST_READY' ||
+      cleanPayload.syncType === 'FRAME0_ACK' ||
+      cleanPayload.syncType === 'FRAME0_GO' ||
+      cleanPayload.syncType === 'REQUEST_OFFER';
+
+    if (preferredTransport === 'cf-edge' && this.ws2 && this.ws2.readyState === WebSocket.OPEN) {
+      try {
+        this.ws2.send(JSON.stringify(msg));
+        return;
+      } catch {}
+    }
     this.sendWs(msg);
-    // Relais mondial mixte : les petits paquets temps réel (inputs/ping) partent aussi sur le 2e relais (VPS <-> Cloudflare Edge)
-    if (!payload.stateBase64 && this.ws2 && this.ws2.readyState === WebSocket.OPEN) {
+    // Double diffusion VPS + Cloudflare Edge uniquement sur les signaux critiques (zéro triple flood à 60 Hz sur 4G)
+    if (isCriticalControl && this.ws2 && this.ws2.readyState === WebSocket.OPEN) {
       try { this.ws2.send(JSON.stringify(msg)); } catch {}
+    }
+  }
+
+  openMatchEdgeChannel(challengeId, { onBinary, onJson, onOpen } = {}) {
+    this.closeMatchEdgeChannel();
+    if (typeof window === 'undefined' || !challengeId) return () => {};
+    this.matchSocketId = challengeId;
+    this._matchHandlers = { onBinary, onJson, onOpen };
+
+    const connectMatchWs = () => {
+      if (this.matchSocketId !== challengeId) return;
+      try {
+        const url = `wss://csw-arcade-signaling.clausephwandji044.workers.dev/ws/match/${encodeURIComponent(challengeId)}?uid=${encodeURIComponent(this.identity?.uid || '')}`;
+        const sock = new WebSocket(url);
+        sock.binaryType = 'arraybuffer';
+        this.matchSocket = sock;
+        sock.onopen = () => {
+          if (this.matchSocket !== sock || this.matchSocketId !== challengeId) {
+            try { sock.close(); } catch {}
+            return;
+          }
+          try {
+            sock.send(JSON.stringify({ type: 'IDENTIFY', uid: this.identity?.uid || '' }));
+          } catch {}
+          this._matchHandlers?.onOpen?.();
+        };
+        sock.onmessage = (event) => {
+          if (this.matchSocket !== sock) return;
+          if (event.data instanceof ArrayBuffer) {
+            this._matchHandlers?.onBinary?.(event.data);
+            return;
+          }
+          try {
+            const msg = JSON.parse(event.data);
+            if (msg?.type === 'RTC_SIGNAL' && msg.challengeId) {
+              const listeners = this.rtcSignalListeners.get(msg.challengeId);
+              listeners?.forEach((cb) => {
+                try { cb(msg); } catch {}
+              });
+            } else {
+              this._matchHandlers?.onJson?.(msg);
+            }
+          } catch {}
+        };
+        sock.onclose = () => {
+          if (this.matchSocket === sock) this.matchSocket = null;
+          if (this.matchSocketId === challengeId) {
+            setTimeout(connectMatchWs, 1200);
+          }
+        };
+        sock.onerror = () => {};
+      } catch {}
+    };
+
+    connectMatchWs();
+    return () => this.closeMatchEdgeChannel(challengeId);
+  }
+
+  closeMatchEdgeChannel(expectedId = null) {
+    if (expectedId && this.matchSocketId !== expectedId) return;
+    this.matchSocketId = null;
+    this._matchHandlers = null;
+    if (this.matchSocket) {
+      try {
+        this.matchSocket.onclose = null;
+        this.matchSocket.close();
+      } catch {}
+      this.matchSocket = null;
+    }
+  }
+
+  isMatchEdgeOpen() {
+    return Boolean(this.matchSocket && this.matchSocket.readyState === WebSocket.OPEN);
+  }
+
+  getMatchEdgeBufferedAmount() {
+    return this.matchSocket?.bufferedAmount || 0;
+  }
+
+  sendMatchEdgeBinary(buf) {
+    if (!this.isMatchEdgeOpen() || !buf) return false;
+    try {
+      this.matchSocket.send(buf);
+      return true;
+    } catch {
+      return false;
+    }
+  }
+
+  sendMatchEdgeJson(payload) {
+    if (!this.isMatchEdgeOpen() || !payload) return false;
+    try {
+      this.matchSocket.send(JSON.stringify(payload));
+      return true;
+    } catch {
+      return false;
     }
   }
 
@@ -1112,6 +1252,10 @@ class FirebaseFightcadeService {
       }
       const order = { in_game_available: 0, available: 1, playing: 2, afk: 3 };
       const list = Array.from(map.values()).sort((a, b) => (order[a.status] ?? 9) - (order[b.status] ?? 9));
+      for (const u of list) {
+        const cc = u?.countryCode || (u?.region && String(u.region).length <= 3 ? u.region : null);
+        if (u?.uid && cc) this.knownUserCountries.set(u.uid, String(cc).toUpperCase());
+      }
       cb(list);
     };
 
@@ -1339,8 +1483,11 @@ class FirebaseFightcadeService {
       fromUid: this.identity.uid,
       fromName: this.identity.name,
       fromRank: this.identity.rank || 'B',
+      fromCountryCode: this.detectedGeo?.countryCode || null,
+      fromRegion: this.detectedGeo?.countryCode || this.identity.region || null,
       toUid: targetUser.uid,
       toName: targetUser.name,
+      toCountryCode: targetUser?.countryCode || this.knownUserCountries.get(targetUser?.uid) || null,
       status: 'pending', // 'pending' | 'accepted' | 'declined' | 'expired'
       expiresAt: Date.now() + 30000,
       createdAt: Date.now(),
@@ -1518,13 +1665,20 @@ class FirebaseFightcadeService {
 
   sendRtcSignal(challengeId, targetUid, signalType, payload) {
     if (!challengeId || !targetUid || !signalType) return;
-    this.sendWs({
+    const msg = {
       type: 'RTC_SIGNAL',
       challengeId,
       targetUid,
       signalType,
       payload,
-    });
+    };
+    this.sendWs(msg);
+    if (this.ws2 && this.ws2.readyState === WebSocket.OPEN) {
+      try { this.ws2.send(JSON.stringify(msg)); } catch {}
+    }
+    if (this.matchSocketId === challengeId) {
+      this.sendMatchEdgeJson(msg);
+    }
   }
 
   subscribeRtcSignal(challengeId, cb) {

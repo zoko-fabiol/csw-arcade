@@ -2,9 +2,12 @@
  * Pilier 3B : Moteur WebRTC DataChannel (UDP-like) + Buffer Circulaire Rollback (8 frames).
  */
 
-const VPS_TURN_IP = '2.24.63.111';
-const RELAY_HOLD_VPS_MS = 1800;
-const RELAY_HOLD_CLOUDFLARE_MS = 4200;
+import {
+  VPS_TURN_IP,
+  PathArbiter,
+  classifyIceRouting,
+  getRelayDelayForCandidate,
+} from './netplayPathArbiter';
 
 function buildIceServers() {
   const servers = [
@@ -72,7 +75,8 @@ function compactIceServers(servers = []) {
     }
     const udpTurn = raw.filter((u) => String(u).startsWith('turn') && String(u).includes('transport=udp'));
     const tls443 = raw.find((u) => String(u).startsWith('turns:') && String(u).includes(':443'));
-    const chosen = [...udpTurn, ...(tls443 ? [tls443] : [])];
+    const tcpTurn = !tls443 ? raw.find((u) => String(u).startsWith('turn:') && String(u).includes('transport=tcp')) : null;
+    const chosen = [...udpTurn, ...(tls443 ? [tls443] : tcpTurn ? [tcpTurn] : [])];
     if (chosen.length > 0) {
       out.push({ ...entry, urls: chosen });
     }
@@ -138,6 +142,10 @@ export class RollbackP2PEngine {
   constructor({
     isHost,
     inputDelay = 1,
+    countryCodeA = '',
+    countryCodeB = '',
+    regionA = '',
+    regionB = '',
     onSignalIce,
     onRenegotiateOffer,
     onStateChange,
@@ -149,7 +157,7 @@ export class RollbackP2PEngine {
     onStats,
   }) {
     this.isHost = Boolean(isHost);
-    this.inputDelay = Math.min(3, Math.max(0, Number(inputDelay) || 0));
+    this.inputDelay = Math.min(4, Math.max(0, Number(inputDelay) || 0));
     this.onSignalIce = onSignalIce;
     this.onRenegotiateOffer = onRenegotiateOffer;
     this.onStateChange = onStateChange;
@@ -159,6 +167,14 @@ export class RollbackP2PEngine {
     this.onGuestReady = onGuestReady;
     this.onRemoteMediaStream = onRemoteMediaStream;
     this.onStats = onStats;
+
+    this.routingConfig = classifyIceRouting({ countryCodeA, countryCodeB, regionA, regionB });
+    this.pathArbiter = new PathArbiter();
+    this.onMatchEdgeSendBinary = null;
+    this.isMatchEdgeOpenFn = null;
+    this.getMatchEdgeBufferedFn = null;
+    this.onVpsConnectedFn = null;
+    this.seenRemoteCandidates = new Set();
 
     this.pc = null;
     this.udpChannel = null; // { ordered: false, maxRetransmits: 0 }
@@ -221,6 +237,9 @@ export class RollbackP2PEngine {
       pingMs: 0,
       jitterMs: 0,
       regionTier: 'Auto',
+      routingMode: this.routingConfig.routingMode,
+      activePath: 'dc',
+      networkType: typeof navigator !== 'undefined' ? (navigator.connection?.effectiveType || 'wifi') : 'wifi',
       rollbackFrames: 0,
       totalRollbacks: 0,
       frameAdvantage: 0,
@@ -235,12 +254,22 @@ export class RollbackP2PEngine {
   applyRegionalProfile(profile) {
     if (!profile || typeof profile !== 'object') return;
     this.regionalProfile = { ...this.regionalProfile, ...profile };
+    this.routingConfig = classifyIceRouting({
+      countryCodeA: profile.countryCode1 || '',
+      countryCodeB: profile.countryCode2 || '',
+      regionA: profile.c1 || '',
+      regionB: profile.c2 || '',
+      forceRelay: false,
+    });
     this.stats.regionTier = this.regionalProfile.label || 'Auto';
+    this.stats.routingMode = this.routingConfig.routingMode;
     const target = Math.max(
       this.regionalProfile.minDelay || 0,
       Math.min(this.regionalProfile.maxDelay || 4, Number(this.regionalProfile.recommendedDelay ?? this.inputDelay))
     );
-    if (target > this.inputDelay) {
+    if (profile.sameCountry && target < this.inputDelay && this.currentFrame === 0) {
+      this.setInputDelay(target);
+    } else if (target > this.inputDelay && this.currentFrame === 0) {
       this.setInputDelay(target);
     } else {
       this.emitStats();
@@ -278,6 +307,12 @@ export class RollbackP2PEngine {
             : 'turn-udp'
         : 'p2p-direct';
       this.icePathState = resolvedState;
+      this.pathArbiter.setDirectP2P(resolvedState === 'p2p-direct');
+      this.pathArbiter.setPathStatus('dc', {
+        open: this.udpChannel?.readyState === 'open',
+        buffered: this.udpChannel?.bufferedAmount || 0,
+      });
+      this.stats.activePath = this.pathArbiter.selectPath();
       this.stats.iceRttMs = Math.round((nominatedPair.currentRoundTripTime || 0) * 1000);
       this._iceRttAt = performance.now();
       this.stats.icePairLabel = `${localCand?.candidateType || '?'}->${remoteCand?.candidateType || '?'}`;
@@ -290,16 +325,32 @@ export class RollbackP2PEngine {
     }).catch(() => {});
   }
 
+  _syncPathStatuses() {
+    this.pathArbiter.setPathStatus('dc', {
+      open: this.udpChannel?.readyState === 'open',
+      buffered: this.udpChannel?.bufferedAmount || 0,
+    });
+    this.pathArbiter.setPathStatus('cf-match', {
+      open: Boolean(this.isMatchEdgeOpenFn?.()),
+      buffered: Number(this.getMatchEdgeBufferedFn?.() || 0),
+    });
+    this.pathArbiter.setPathStatus('vps-ws', {
+      open: Boolean(this.onVpsConnectedFn ? this.onVpsConnectedFn() : this.onRelayButtonFallback),
+      buffered: 0,
+    });
+    this.stats.activePath = this.pathArbiter.selectPath();
+  }
+
   _recordRttSample(rawRttMs, src = 'dc') {
     // Ignorer les pics de file d'attente pendant l'envoi du savestate Frame 0 (évite un faux ping de 1200 ms sur 4G)
     if (this.isSendingFrame0 && rawRttMs > 400) return;
-    // Meilleur des deux chemins (DataChannel/TURN vs WebSocket VPS) : les inputs partent sur les deux, le premier arrivé gagne
-    const nowTs = performance.now();
-    if (!this._pathRtt) this._pathRtt = {};
-    this._pathRtt[src] = { v: rawRttMs, at: nowTs };
-    for (const k of Object.keys(this._pathRtt)) {
-      const e = this._pathRtt[k];
-      if (nowTs - e.at < 3500 && e.v < rawRttMs) rawRttMs = e.v;
+    const clampedSrc = Math.max(1, Math.min(2500, Math.round(rawRttMs)));
+    this.pathArbiter.recordRtt(src, clampedSrc);
+    this._syncPathStatuses();
+    // Meilleur RTT mesuré par l'Arbitre sur les chemins sains (DC / Cloudflare /ws/match / VPS WS)
+    const bestArbiter = this.pathArbiter.getBestRttMs();
+    if (bestArbiter !== null && bestArbiter < rawRttMs) {
+      rawRttMs = bestArbiter;
     }
     // Un PONG en retard à cause d'un thread JS saturé (émulateur) n'est PAS de la latence réseau :
     // on le borne avec le RTT ICE réel mesuré par la pile réseau native (STUN consent), hors boucle JS.
@@ -419,24 +470,23 @@ export class RollbackP2PEngine {
       rtcpMuxPolicy: 'require',
     });
 
-    // Cascade ICE : P2P direct (host/srflx) immédiat -> relais VPS unique (+1.8 s) -> TURN Cloudflare (+4.2 s)
-    // Évite que WebRTC nomine un TURN lointain (ex. 606 ms Wi-Fi <-> 4G même pays) avant la perforation NAT directe.
+    // Cascade ICE adaptative selon la distance :
+    // - SAME_COUNTRY : P2P direct immédiat (host/srflx IPv4+IPv6), relais retenus 1.4s (VPS) / 2.6s (CF) pour ne pas forcer TURN.
+    // - CROSS_COUNTRY : hold 0ms pour activer Cloudflare Global Anycast TURN + VPS Coturn immédiatement sans attendre.
     this.pc.onicecandidate = (e) => {
       if (!e.candidate) return;
       const json = e.candidate.toJSON();
       const text = String(json.candidate || '');
-      const isRelay = / typ relay/.test(text);
+      const delay = getRelayDelayForCandidate(text, e.url, this.routingConfig, forceRelay);
       const sendNow = () => {
         if (this.destroyed) return;
         this.localCandidates.push(json);
         this.onSignalIce?.(json);
       };
-      if (!isRelay || forceRelay) {
+      if (delay <= 0) {
         sendNow();
         return;
       }
-      const isVps = text.includes(VPS_TURN_IP) || String(e.url || '').includes(VPS_TURN_IP);
-      const delay = isVps ? RELAY_HOLD_VPS_MS : RELAY_HOLD_CLOUDFLARE_MS;
       setTimeout(() => {
         if (this.destroyed || !this.pc) return;
         const st = this.pc.iceConnectionState;
@@ -444,6 +494,20 @@ export class RollbackP2PEngine {
         sendNow();
       }, delay);
     };
+
+    // Bascule immédiate si l'appareil change d'interface (Wi-Fi <-> 4G <-> 5G) en plein match
+    if (typeof window !== 'undefined' && !this._netHandoverHandler) {
+      this._netHandoverHandler = () => {
+        this.stats.networkType = navigator.connection?.effectiveType || 'online';
+        if (this._netHandoverTimer) clearTimeout(this._netHandoverTimer);
+        this._netHandoverTimer = setTimeout(() => {
+          if (this.destroyed || !this.pc) return;
+          this.restartIceConnection({ forceRelay: false });
+        }, 400);
+      };
+      window.addEventListener('online', this._netHandoverHandler);
+      try { navigator.connection?.addEventListener?.('change', this._netHandoverHandler); } catch {}
+    }
 
     this.pc.onnegotiationneeded = async () => {
       if (!this.isHost || !this.initialOfferSent || this.destroyed || !this.pc || this.makingOffer) return;
@@ -667,6 +731,11 @@ export class RollbackP2PEngine {
 
   async addRemoteCandidate(cand) {
     if (!cand) return;
+    const candKey = typeof cand === 'string' ? cand : String(cand.candidate || '') + '|' + String(cand.sdpMid || '');
+    if (candKey !== '|') {
+      if (this.seenRemoteCandidates.has(candKey)) return;
+      this.seenRemoteCandidates.add(candKey);
+    }
     if (!this.hasRemoteDesc || !this.pc) {
       this.pendingCandidates.push(cand);
       return;
@@ -908,6 +977,45 @@ export class RollbackP2PEngine {
     this.emitStats();
   }
 
+  _sendOverVpsRelay(rawBuf) {
+    if (!this.onRelayButtonFallback) return false;
+    const bytes = new Uint8Array(rawBuf);
+    let binStr = '';
+    for (let i = 0; i < bytes.length; i++) {
+      binStr += String.fromCharCode(bytes[i]);
+    }
+    try {
+      this.onRelayButtonFallback({ packetB64: btoa(binStr), preferredTransport: 'vps' });
+      return true;
+    } catch {
+      return false;
+    }
+  }
+
+  _sendBinaryPing(targetPath) {
+    const pBuf = new ArrayBuffer(9);
+    const pView = new DataView(pBuf);
+    pView.setUint8(0, PACKET_PING_BIN);
+    pView.setFloat64(1, performance.now(), false);
+    if (targetPath === 'dc' && this.udpChannel?.readyState === 'open') {
+      this.udpChannel.send(pBuf);
+      return true;
+    }
+    if (targetPath === 'cf-match' && this.onMatchEdgeSendBinary) {
+      return Boolean(this.onMatchEdgeSendBinary(pBuf));
+    }
+    return false;
+  }
+
+  handleMatchEdgeBinary(buffer) {
+    if (!buffer || this.destroyed) return;
+    if (buffer instanceof ArrayBuffer) {
+      this.handleBinaryPacket(buffer, 'cf-match');
+    } else if (ArrayBuffer.isView(buffer)) {
+      this.handleBinaryPacket(buffer.buffer.slice(buffer.byteOffset, buffer.byteOffset + buffer.byteLength), 'cf-match');
+    }
+  }
+
   sendGgpoPacket(buffer) {
     if (!buffer) return;
     const rawBuf =
@@ -920,41 +1028,43 @@ export class RollbackP2PEngine {
 
     const bytes = new Uint8Array(rawBuf);
     const magic = bytes[0];
-    let sentP2P = false;
-
-    if ((magic === 0x5b || magic === 0x5c || magic === 0xcc) && this.reliableChannel?.readyState === 'open') {
-      try {
-        this.reliableChannel.send(rawBuf);
-        sentP2P = true;
-      } catch {
-        /* noop */
-      }
-    }
-
-    if (this.udpChannel?.readyState === 'open') {
-      try {
-        this.udpChannel.send(rawBuf);
-        sentP2P = true;
-      } catch {
-        /* noop */
-      }
-    }
-
-    // Course à deux chemins : si le DataChannel passe par un relais TURN (pas de P2P direct), on double les inputs
-    // sur le WebSocket VPS (1 seul saut, ping plancher). Le récepteur garde le premier paquet arrivé (dédoublonnage par frame).
-    const viaRelayPath = this.icePathState && this.icePathState !== 'p2p-direct';
     const isInputPacket = magic === 0x5a || magic === 0x5d;
-    // Repli WebSocket VPS si aucun DataChannel P2P/TURN n'est ouvert, ou en doublon pour la course VPS/TURN
-    if ((!sentP2P || (viaRelayPath && isInputPacket)) && this.onRelayButtonFallback) {
-      let binStr = '';
-      for (let i = 0; i < bytes.length; i++) {
-        binStr += String.fromCharCode(bytes[i]);
+
+    // Paquets critiques (0x5B ACK / 0x5C GO / 0xCC Resync / 0xCB Checksum) : canal fiable + secours
+    if (!isInputPacket) {
+      let sent = false;
+      if ((magic === 0x5b || magic === 0x5c || magic === 0xcc) && this.reliableChannel?.readyState === 'open') {
+        try { this.reliableChannel.send(rawBuf); sent = true; } catch {}
       }
-      try {
-        this.onRelayButtonFallback({ packetB64: btoa(binStr) });
-      } catch {
-        /* noop */
+      if (this.udpChannel?.readyState === 'open') {
+        try { this.udpChannel.send(rawBuf); sent = true; } catch {}
       }
+      if (!sent && this.onMatchEdgeSendBinary?.(rawBuf)) sent = true;
+      if (!sent) this._sendOverVpsRelay(rawBuf);
+      return;
+    }
+
+    // Paquets d'inputs 60 Hz : Arbitre Actif -> 1 seul chemin vainqueur (zéro triple flood sur 4G/5G !)
+    this._syncPathStatuses();
+    const chosen = this.pathArbiter.selectPath();
+    let delivered = false;
+    if (chosen === 'dc' && this.udpChannel?.readyState === 'open') {
+      try { this.udpChannel.send(rawBuf); delivered = true; } catch {}
+    } else if (chosen === 'cf-match' && this.onMatchEdgeSendBinary?.(rawBuf)) {
+      delivered = true;
+    } else if (chosen === 'vps-ws') {
+      delivered = this._sendOverVpsRelay(rawBuf);
+    }
+
+    // Failover instantané si le chemin choisi a échoué à l'envoi
+    if (!delivered) {
+      if (this.udpChannel?.readyState === 'open') {
+        try { this.udpChannel.send(rawBuf); delivered = true; } catch {}
+      }
+      if (!delivered && this.onMatchEdgeSendBinary?.(rawBuf)) delivered = true;
+      if (!delivered) this._sendOverVpsRelay(rawBuf);
+    } else {
+      this.pathArbiter.recordTx(chosen);
     }
   }
 
@@ -1065,12 +1175,11 @@ export class RollbackP2PEngine {
     }
     if (data.syncType === 'PONG' && typeof data.t === 'number') {
       const wsRtt = performance.now() - data.t;
+      this.pathArbiter.recordRx('vps-ws');
       if (this.udpChannel?.readyState !== 'open') {
-        this.stats.p2pState = 'edge-relay';
-        this._recordRttSample(wsRtt, 'ws');
-      } else if (this.icePathState && this.icePathState !== 'p2p-direct') {
-        this._recordRttSample(wsRtt, 'ws');
+        this.stats.p2pState = this.isMatchEdgeOpenFn?.() ? 'cf-edge-bin' : 'edge-relay';
       }
+      this._recordRttSample(wsRtt, 'vps-ws');
       return;
     }
     if (data.syncType === 'NETPLAY_EVENT' && data.eventData) {
@@ -1121,7 +1230,7 @@ export class RollbackP2PEngine {
         for (let i = 0; i < binStr.length; i++) {
           bytes[i] = binStr.charCodeAt(i);
         }
-        this.handleBinaryPacket(bytes.buffer);
+        this.handleBinaryPacket(bytes.buffer, 'vps-ws');
       } catch {}
       return;
     }
@@ -1161,15 +1270,11 @@ export class RollbackP2PEngine {
       tick += 1;
       this.stats.loopLagMs = Math.max(0, Math.round(lagMax));
       lagMax = 0;
+      this._syncPathStatuses();
       if (tick % 2 === 0) this._refreshIcePathType();
       if (this.udpChannel?.readyState === 'open') {
         try {
-          // Paquet PING binaire ultra-léger de 9 octets (zéro JSON sur UDP)
-          const pBuf = new ArrayBuffer(9);
-          const pView = new DataView(pBuf);
-          pView.setUint8(0, PACKET_PING_BIN);
-          pView.setFloat64(1, performance.now(), false);
-          this.udpChannel.send(pBuf);
+          this._sendBinaryPing('dc');
           // Keepalive bitmask uniquement si le canal GGPO direct (0x5A @ 60 Hz) n'est pas actif
           if (!this.directPort) {
             const buf = new ArrayBuffer(7);
@@ -1182,16 +1287,14 @@ export class RollbackP2PEngine {
         } catch {
           /* noop */
         }
-      } else if (this.onRelayButtonFallback) {
-        try {
-          this.onRelayButtonFallback({ syncType: 'PING', t: performance.now() });
-        } catch {
-          /* noop */
-        }
       }
-      // Sonde VPS en parallèle quand le DataChannel est sur un relais TURN (pour choisir le meilleur chemin)
-      if (this.udpChannel?.readyState === 'open' && this.icePathState && this.icePathState !== 'p2p-direct' && this.onRelayButtonFallback) {
-        try { this.onRelayButtonFallback({ syncType: 'PING', t: performance.now() }); } catch {}
+      // Sonde légère des chemins auxiliaires toutes les 2s uniquement si pas en P2P Direct (arbitrage CF Edge vs VPS)
+      const needAuxProbe = !this.icePathState || this.icePathState !== 'p2p-direct' || this.udpChannel?.readyState !== 'open';
+      if (needAuxProbe && (tick % 2 === 1 || this.udpChannel?.readyState !== 'open')) {
+        try { this._sendBinaryPing('cf-match'); } catch {}
+        if (this.onRelayButtonFallback) {
+          try { this.onRelayButtonFallback({ syncType: 'PING', t: performance.now(), preferredTransport: 'vps' }); } catch {}
+        }
       }
     }, 1000);
   }
@@ -1284,75 +1387,90 @@ export class RollbackP2PEngine {
     const transferNum = (((cleanGen << 24) | ((Date.now() ^ ((cleanSyncFrame & 0xffff) << 4)) & 0x00ffffff)) >>> 0);
     const transferId = `f0bin_${transferNum}`;
     this.pendingAckTransferId = transferId;
-    let sentOverRtc = false;
+    this._activeFrame0Transport = null;
 
-    if (this.reliableChannel?.readyState === 'open') {
-      sentOverRtc = true;
-      const dc = this.reliableChannel;
-      // Décoder Base64 -> binaire brut (-33% de volume réseau) et streamer par blocs de 16 Ko avec VRAIE backpressure anti-bufferbloat 4G !
+    const sendBinaryChunksOn = async (dcOrFn, { throttleMs = 0, useBufferedWait = false, tag = 'rtc' } = {}) => {
+      this._activeFrame0Transport = tag;
       this.isSendingFrame0 = true;
-      (async () => {
-        try {
-          try { dc.bufferedAmountLowThreshold = 16384; } catch {}
-          const isGz = stateBase64.startsWith('GZ:');
-          let rawBytes;
-          if (isGz) {
-            const binStr = atob(stateBase64.slice(3));
-            rawBytes = new Uint8Array(binStr.length);
-            for (let k = 0; k < binStr.length; k++) rawBytes[k] = binStr.charCodeAt(k);
-          } else {
-            rawBytes = new TextEncoder().encode(stateBase64);
-          }
-          const BIN_CHUNK = 16384;
-          const binTotal = Math.max(1, Math.ceil(rawBytes.byteLength / BIN_CHUNK));
-          const magic = isGz ? 0xf0 : 0xf1;
+      try {
+        if (useBufferedWait && dcOrFn) {
+          try { dcOrFn.bufferedAmountLowThreshold = 16384; } catch {}
+        }
+        const isGz = stateBase64.startsWith('GZ:');
+        let rawBytes;
+        if (isGz) {
+          const binStr = atob(stateBase64.slice(3));
+          rawBytes = new Uint8Array(binStr.length);
+          for (let k = 0; k < binStr.length; k++) rawBytes[k] = binStr.charCodeAt(k);
+        } else {
+          rawBytes = new TextEncoder().encode(stateBase64);
+        }
+        const BIN_CHUNK = 16384;
+        const binTotal = Math.max(1, Math.ceil(rawBytes.byteLength / BIN_CHUNK));
+        const magic = isGz ? 0xf0 : 0xf1;
 
-          for (let i = 0; i < binTotal; i++) {
-            if (this.destroyed || this.pendingAckTransferId !== transferId || dc.readyState !== 'open') break;
+        for (let i = 0; i < binTotal; i++) {
+          if (this.destroyed || this.pendingAckTransferId !== transferId) break;
+          if (useBufferedWait) {
+            if (dcOrFn.readyState !== 'open') break;
             let waitLoops = 0;
-            while (dc.bufferedAmount > 32768 && waitLoops < 20 && !this.destroyed && dc.readyState === 'open') {
+            while (dcOrFn.bufferedAmount > 32768 && waitLoops < 20 && !this.destroyed && dcOrFn.readyState === 'open') {
               waitLoops += 1;
               await new Promise((resolve) => {
                 let done = false;
                 const finish = () => {
                   if (done) return;
                   done = true;
-                  dc.removeEventListener?.('bufferedamountlow', finish);
+                  dcOrFn.removeEventListener?.('bufferedamountlow', finish);
                   resolve();
                 };
-                dc.addEventListener?.('bufferedamountlow', finish);
+                dcOrFn.addEventListener?.('bufferedamountlow', finish);
                 setTimeout(finish, 180);
               });
             }
-            const slice = rawBytes.subarray(i * BIN_CHUNK, Math.min(rawBytes.byteLength, (i + 1) * BIN_CHUNK));
-            const pkt = new ArrayBuffer(13 + slice.byteLength);
-            const hdr = new DataView(pkt);
-            hdr.setUint8(0, magic);
-            hdr.setUint32(1, transferNum, false);
-            hdr.setUint16(5, i, false);
-            hdr.setUint16(7, binTotal, false);
-            hdr.setUint32(9, cleanSyncFrame, false);
-            new Uint8Array(pkt, 13).set(slice);
-            dc.send(pkt);
+          } else if (tag === 'cf-match' && Number(this.getMatchEdgeBufferedFn?.() || 0) > 65536) {
+            await new Promise((r) => setTimeout(r, 40));
           }
-        } catch {
-          this.pendingFrame0State = { stateBase64, syncFrame: cleanSyncFrame, syncGen: cleanGen };
-        } finally {
-          this.isSendingFrame0 = false;
+          const slice = rawBytes.subarray(i * BIN_CHUNK, Math.min(rawBytes.byteLength, (i + 1) * BIN_CHUNK));
+          const pkt = new ArrayBuffer(13 + slice.byteLength);
+          const hdr = new DataView(pkt);
+          hdr.setUint8(0, magic);
+          hdr.setUint32(1, transferNum, false);
+          hdr.setUint16(5, i, false);
+          hdr.setUint16(7, binTotal, false);
+          hdr.setUint32(9, cleanSyncFrame, false);
+          new Uint8Array(pkt, 13).set(slice);
+          if (useBufferedWait) {
+            dcOrFn.send(pkt);
+          } else {
+            dcOrFn(pkt);
+          }
+          if (throttleMs > 0 && i + 1 < binTotal) {
+            await new Promise((r) => setTimeout(r, throttleMs));
+          }
         }
-      })();
-    } else {
-      this.pendingFrame0State = { stateBase64, syncFrame: cleanSyncFrame, syncGen: cleanGen };
-    }
+      } catch {
+        this.pendingFrame0State = { stateBase64, syncFrame: cleanSyncFrame, syncGen: cleanGen };
+      } finally {
+        this.isSendingFrame0 = false;
+      }
+    };
 
     const dispatchWsChunks = async () => {
       if (!this.onRelayButtonFallback || this.destroyed) return;
+      if (this._activeFrame0Transport === 'rtc' && this.reliableChannel?.readyState === 'open' && !this.frame0FallbackTimer) return;
+      // Préférer le canal binaire Cloudflare /ws/match/:matchId (-33 % bande passante 4G vs JSON Base64) si disponible
+      if (this.isMatchEdgeOpenFn?.() && this.onMatchEdgeSendBinary) {
+        await sendBinaryChunksOn(this.onMatchEdgeSendBinary, { throttleMs: 8, tag: 'cf-match' });
+        return;
+      }
       const WS_CHUNK = 16384; // 16 Ko cadencés pour laisser passer les touches & pings sans latence
       const wsTotal = Math.ceil(stateBase64.length / WS_CHUNK);
       const wsTransferId = `${transferId}_ws`;
       try {
         for (let i = 0; i < wsTotal; i++) {
           if (this.destroyed || this.pendingAckTransferId !== transferId) break;
+          if (this._activeFrame0Transport === 'rtc' && this.reliableChannel?.readyState === 'open') break;
           const chunk = stateBase64.slice(i * WS_CHUNK, (i + 1) * WS_CHUNK);
           this.onRelayButtonFallback({
             syncType: 'FRAME0_CHUNK',
@@ -1372,20 +1490,29 @@ export class RollbackP2PEngine {
       }
     };
 
-    // Si WebRTC fiable est ouvert, ne basculer sur le relais WS que si l'ACK tarde vraiment (> 4500ms) pour ne pas saturer la ligne.
+    let sentOverRtc = false;
+    if (this.reliableChannel?.readyState === 'open') {
+      sentOverRtc = true;
+      sendBinaryChunksOn(this.reliableChannel, { useBufferedWait: true, tag: 'rtc' });
+    } else {
+      this.pendingFrame0State = { stateBase64, syncFrame: cleanSyncFrame, syncGen: cleanGen };
+    }
+
+    // Si WebRTC fiable est ouvert, ne basculer sur le relais que si l'ACK tarde vraiment (> 4500ms) sans jamais doubler l'upload 4G.
     if (!sentOverRtc) {
       dispatchWsChunks();
-    } else if (this.onRelayButtonFallback) {
+    } else if (this.onRelayButtonFallback || this.onMatchEdgeSendBinary) {
       this.frame0FallbackTimer = setTimeout(() => {
         this.frame0FallbackTimer = null;
         if (this.reliableChannel?.readyState === 'open' && this.reliableChannel.bufferedAmount > 0) {
-          // Canal WebRTC toujours en train de débiter activement : patienter encore 3s avant doublon WS
           this.frame0FallbackTimer = setTimeout(() => {
             this.frame0FallbackTimer = null;
+            this._activeFrame0Transport = 'fallback';
             dispatchWsChunks();
           }, 3000);
           return;
         }
+        this._activeFrame0Transport = 'fallback';
         dispatchWsChunks();
       }, 4500);
     }
@@ -1402,31 +1529,40 @@ export class RollbackP2PEngine {
     return entry && entry.frame === frame ? entry.stateBase64 : null;
   }
 
-  handleBinaryPacket(buffer) {
+  handleBinaryPacket(buffer, src = 'dc') {
     if (!buffer || buffer.byteLength < 1) return;
+    this.pathArbiter.recordRx(src);
     const view = new DataView(buffer);
     const magic = view.getUint8(0);
 
-    // Paquets binaires PING/PONG 9 octets (zéro surcharge JSON sur UDP)
+    // Paquet chunk savestate Frame 0 reçu par canal binaire Edge (/ws/match/:matchId)
+    if (magic === 0xf0 || magic === 0xf1) {
+      this._handleIncomingBinaryStateChunk(buffer);
+      return;
+    }
+
+    // Paquets binaires PING/PONG 9 octets (zéro surcharge JSON sur UDP / Edge binaire)
     if (buffer.byteLength === 9 && magic === PACKET_PING_BIN) {
       const ts = view.getFloat64(1, false);
-      if (this.udpChannel?.readyState === 'open') {
-        try {
-          const pongBuf = new ArrayBuffer(9);
-          const pView = new DataView(pongBuf);
-          pView.setUint8(0, PACKET_PONG_BIN);
-          pView.setFloat64(1, ts, false);
-          this.udpChannel.send(pongBuf);
-        } catch {}
+      const pongBuf = new ArrayBuffer(9);
+      const pView = new DataView(pongBuf);
+      pView.setUint8(0, PACKET_PONG_BIN);
+      pView.setFloat64(1, ts, false);
+      if (src === 'cf-match' && this.onMatchEdgeSendBinary) {
+        try { this.onMatchEdgeSendBinary(pongBuf); } catch {}
+      } else if (this.udpChannel?.readyState === 'open') {
+        try { this.udpChannel.send(pongBuf); } catch {}
       }
       return;
     }
     if (buffer.byteLength === 9 && magic === PACKET_PONG_BIN) {
       const ts = view.getFloat64(1, false);
-      if (this.stats.p2pState !== 'turn-udp' && this.stats.p2pState !== 'turn-vps' && this.stats.p2pState !== 'p2p-direct') {
+      if (this.udpChannel?.readyState !== 'open' && src === 'cf-match') {
+        this.stats.p2pState = 'cf-edge-bin';
+      } else if (this.stats.p2pState !== 'turn-udp' && this.stats.p2pState !== 'turn-vps' && this.stats.p2pState !== 'p2p-direct') {
         this.stats.p2pState = this.icePathState || 'connected';
       }
-      this._recordRttSample(performance.now() - ts);
+      this._recordRttSample(performance.now() - ts, src);
       return;
     }
 
@@ -1508,6 +1644,13 @@ export class RollbackP2PEngine {
 
   destroy() {
     this.destroyed = true;
+    if (this._netHandoverTimer) clearTimeout(this._netHandoverTimer);
+    if (this._netHandoverHandler && typeof window !== 'undefined') {
+      window.removeEventListener('online', this._netHandoverHandler);
+      try { navigator.connection?.removeEventListener?.('change', this._netHandoverHandler); } catch {}
+    }
+    this._netHandoverHandler = null;
+    this._netHandoverTimer = null;
     if (this.pingInterval) clearInterval(this.pingInterval);
     if (this.lagInterval) clearInterval(this.lagInterval);
     this.lagInterval = null;

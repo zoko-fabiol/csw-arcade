@@ -146,8 +146,14 @@ export function UnifiedStageModal({
           window.location.origin
         );
       }
+      if (typeof localP2pStats?.recommendedDelay === 'number' && !localP2pStats?.currentFrame) {
+        iframeRef.current.contentWindow.postMessage(
+          { type: 'SET_GGPO_OPTIONS', inputDelay: localP2pStats.inputDelay, manual: false },
+          window.location.origin
+        );
+      }
     } catch {}
-  }, [session?.isNetplay, localP2pStats?.pingMs]);
+  }, [session?.isNetplay, localP2pStats?.pingMs, localP2pStats?.inputDelay]);
 
   const getMyDisplayName = () =>
     userProfileRef.current?.displayName ||
@@ -1357,8 +1363,10 @@ export function UnifiedStageModal({
                       ? ' P2P'
                       : p2pStats.p2pState === 'turn-vps'
                         ? ' TURN-VPS'
+                        : p2pStats.p2pState === 'cf-edge-bin'
+                          ? ' CF-EDGE'
                         : p2pStats.p2pState === 'turn-udp'
-                        ? ' TURN'
+                          ? ' TURN-CF'
                         : p2pStats.p2pState === 'turn-tcp'
                           ? ' TURN-TCP'
                           : p2pStats.p2pState === 'edge-relay' || p2pStats.p2pState === 'relay-vps'
@@ -1782,8 +1790,12 @@ export function UnifiedStageModal({
                     ? '⚡ P2P Direct UDP'
                     : p2pStats?.p2pState === 'turn-vps'
                       ? `🌐 Relais VPS unique (${p2pStats.icePairLabel || ''} · ICE ${p2pStats.iceRttMs || '?'}ms)`
-                      : p2pStats?.p2pState === 'turn-udp'
-                      ? '🌐 TURN Anycast UDP'
+                      : p2pStats?.p2pState === 'cf-edge-bin'
+                        ? '☁️ Cloudflare Match Edge (Binaire)'
+                        : p2pStats?.p2pState === 'turn-udp'
+                          ? '☁️ TURN Cloudflare Anycast UDP'
+                          : p2pStats?.p2pState === 'turn-tcp'
+                            ? '🛡️ TURN TCP/TLS Pare-feu'
                       : p2pStats?.p2pState === 'edge-relay' || p2pStats?.p2pState === 'relay-vps'
                         ? '🛡️ Edge Relay'
                         : '⏳ Négociation ICE…'}
@@ -1815,6 +1827,10 @@ export function UnifiedStageModal({
               <div className="flex items-center justify-between text-[10px] font-mono text-neutral-400 px-0.5">
                 <span>Réseau ICE : <strong className="text-cyan-300">{p2pStats?.iceRttMs ?? '?'}ms</strong> ({p2pStats?.icePairLabel || '?'})</span>
                 <span>Lag JS : <strong className={(p2pStats?.loopLagMs || 0) > 80 ? 'text-red-400' : 'text-emerald-300'}>{p2pStats?.loopLagMs ?? 0}ms</strong></span>
+              </div>
+              <div className="flex items-center justify-between text-[10px] font-mono text-neutral-400 px-0.5">
+                <span>Mode : <strong className="text-cyan-300">{p2pStats?.routingMode === 'same_country' ? 'Même pays (WebRTC)' : 'Mondial (CF+VPS)'}</strong></span>
+                <span>Voie active : <strong className="text-emerald-300">{p2pStats?.activePath || 'dc'}</strong></span>
               </div>
               <div className="flex items-center justify-between text-[10px] font-mono text-neutral-400 px-0.5">
                 <span>Délai : <strong className="text-cyan-300">{p2pStats?.inputDelay ?? inputDelay}f</strong> (rec. {p2pStats?.recommendedDelay ?? 0}f)</span>

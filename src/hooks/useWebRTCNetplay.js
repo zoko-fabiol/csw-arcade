@@ -11,51 +11,31 @@ import {
 } from '../services/localFirestore';
 import { db } from '../config/firebase';
 
-const RTC_CONFIG = {
+import { fetchDynamicTurnServers } from '../services/rollbackP2P';
+
+const BASE_RTC_CONFIG = {
   iceServers: [
-    // STUN publics redondants haute disponibilité
+    { urls: 'stun:2.24.63.111:3478' },
+    { urls: 'stun:stun.cloudflare.com:3478' },
     { urls: 'stun:stun.l.google.com:19302' },
     { urls: 'stun:stun1.l.google.com:19302' },
-    { urls: 'stun:stun2.l.google.com:19302' },
-    { urls: 'stun:global.stun.twilio.com:3478' },
-    { urls: 'stun:openrelay.metered.ca:80' },
-
-    // TURN OpenRelay (UDP & TCP/TLS) - Franchit les Box Wi-Fi résidentielles distantes et NAT 4G/CGNAT
-    {
-      urls: [
-        'turn:openrelay.metered.ca:80',
-        'turn:openrelay.metered.ca:443',
-        'turn:openrelay.metered.ca:443?transport=tcp'
-      ],
-      username: 'openrelayproject',
-      credential: 'openrelayproject'
-    },
-    {
-      urls: [
-        'turn:openrelay.metered.ca:80',
-        'turn:openrelay.metered.ca:443',
-        'turn:openrelay.metered.ca:443?transport=tcp'
-      ],
-      username: 'openrelay',
-      credential: 'openrelay'
-    },
-    // TURNS (TLS port 443 pour contourner les pare-feux stricts et filtrages 4G/Box)
-    {
-      urls: 'turns:openrelay.metered.ca:443?transport=tcp',
-      username: 'openrelayproject',
-      credential: 'openrelayproject'
-    },
-    {
-      urls: 'turns:openrelay.metered.ca:443?transport=tcp',
-      username: 'openrelay',
-      credential: 'openrelay'
-    }
   ],
-  iceCandidatePoolSize: 10,
-  iceTransportPolicy: 'all', // Permet le P2P direct quand c'est possible, bascule sur TURN si nécessaire
+  iceCandidatePoolSize: 6,
+  iceTransportPolicy: 'all',
   bundlePolicy: 'max-bundle',
   rtcpMuxPolicy: 'require'
 };
+
+async function buildDynamicRtcConfig() {
+  const dyn = await Promise.race([
+    fetchDynamicTurnServers().catch(() => []),
+    new Promise((r) => setTimeout(() => r([]), 2000)),
+  ]);
+  return {
+    ...BASE_RTC_CONFIG,
+    iceServers: [...BASE_RTC_CONFIG.iceServers, ...(Array.isArray(dyn) ? dyn : [])],
+  };
+}
 
 /**
  * Hook React personnalisé encapsulant la gestion WebRTC P2P + Signalisation Firestore v10
@@ -193,7 +173,8 @@ export function useWebRTCNetplay() {
     isHostRef.current = true;
 
     try {
-      const pc = new RTCPeerConnection(RTC_CONFIG);
+      const rtcConfig = await buildDynamicRtcConfig();
+      const pc = new RTCPeerConnection(rtcConfig);
       peerConnectionRef.current = pc;
 
       // Création du RTCDataChannel selon le cahier des charges strict :
@@ -317,7 +298,8 @@ export function useWebRTCNetplay() {
         throw new Error("L'offre SDP de l'hôte est introuvable dans ce salon.");
       }
 
-      const pc = new RTCPeerConnection(RTC_CONFIG);
+      const rtcConfig = await buildDynamicRtcConfig();
+      const pc = new RTCPeerConnection(rtcConfig);
       peerConnectionRef.current = pc;
 
       // 1. Écoute de l'ouverture du DataChannel initié par l'Hôte

@@ -480,9 +480,24 @@ export default function App() {
     preserveRunningGame = false,
   }) => {
     p2pEngineRef.current?.destroy();
+    const myCc = firebaseFightcadeService.getMyCountryCode() || '';
+    const oppFriend = friendsState.friends.find((f) => f.uid === opponentUid);
+    const oppCc = firebaseFightcadeService.getPeerCountryCode(opponentUid) || (String(oppFriend?.region || '').length <= 3 ? oppFriend.region : '') || '';
+    const myReg = myCc || settings?.system?.region || userProfileRef.current?.region || 'europe';
+    const oppReg = oppCc || oppFriend?.region || 'unknown';
+    const cachedPeerPing = firebaseFightcadeService.getCachedPeerPing(opponentUid);
+    const seededDelay =
+      typeof cachedPeerPing === 'number' && cachedPeerPing > 0
+        ? (cachedPeerPing <= 28 ? 0 : cachedPeerPing <= 65 ? 1 : cachedPeerPing <= 115 ? 2 : cachedPeerPing <= 170 ? 3 : 4)
+        : (settings?.netplay?.inputDelay ?? 2);
+
     const engine = new RollbackP2PEngine({
       isHost,
-      inputDelay: settings?.netplay?.inputDelay ?? 2,
+      inputDelay: seededDelay,
+      countryCodeA: myCc,
+      countryCodeB: oppCc,
+      regionA: myReg,
+      regionB: oppReg,
       onSignalIce: (cand) => {
         firebaseFightcadeService.postIceCandidate(challengeId, isHost ? 'caller' : 'callee', cand, opponentUid);
       },
@@ -490,8 +505,15 @@ export default function App() {
         firebaseFightcadeService.postRenegotiateOffer(challengeId, offer, opponentUid);
       },
     });
+    if (typeof cachedPeerPing === 'number' && cachedPeerPing > 0) {
+      engine.stats.pingMs = cachedPeerPing;
+    }
 
-    // Secours WebSocket VPS en cas de filtrage NAT / Box (supporte les paquets binaires GGPO 0x5A/0xCB et les savestates Frame 0)
+    // Secours WebSocket VPS / Edge en cas de filtrage NAT / Box (supporte les paquets binaires GGPO et Frame 0)
+    engine.onVpsConnectedFn = () => firebaseFightcadeService.wsConnected;
+    engine.isMatchEdgeOpenFn = () => firebaseFightcadeService.isMatchEdgeOpen();
+    engine.getMatchEdgeBufferedFn = () => firebaseFightcadeService.getMatchEdgeBufferedAmount();
+    engine.onMatchEdgeSendBinary = (buf) => firebaseFightcadeService.sendMatchEdgeBinary(buf);
     engine.onRelayButtonFallback = (payload) => {
       if (opponentUid && payload) {
         firebaseFightcadeService.sendRelayInput(opponentUid, payload);
@@ -500,7 +522,19 @@ export default function App() {
     firebaseFightcadeService.onRelayInput((data) => {
       engine.handleRelayData(data);
     });
-    engine.addCleanup(() => firebaseFightcadeService.onRelayInput(null));
+    const closeMatchEdge = firebaseFightcadeService.openMatchEdgeChannel(challengeId, {
+      onBinary: (buf) => engine.handleMatchEdgeBinary(buf),
+      onJson: (msg) => {
+        if (msg?.syncType) engine.handleRelayData(msg);
+      },
+      onOpen: () => {
+        engine._syncPathStatuses?.();
+      },
+    });
+    engine.addCleanup(() => {
+      firebaseFightcadeService.onRelayInput(null);
+      closeMatchEdge();
+    });
 
     const unsubRtc = firebaseFightcadeService.subscribeRtcSignal(challengeId, async (msg) => {
       if (!msg?.signalType || !msg.payload) return;
@@ -591,11 +625,10 @@ export default function App() {
       engine.addCleanup(unsubCh);
     }
 
-    // Calibration automatique du stabilisateur de ping VPS selon les continents des deux joueurs
-    const myReg = settings?.system?.region || userProfileRef.current?.region || 'europe';
-    const oppFriend = friendsState.friends.find((f) => f.uid === opponentUid);
-    const oppReg = oppFriend?.region || myReg;
-    fetch(`/api/netplay-profile?r1=${encodeURIComponent(myReg)}&r2=${encodeURIComponent(oppReg)}`)
+    // Calibration automatique du routage ICE & du délai GGPO selon le couple pays/continent des deux joueurs
+    fetch(
+      `/api/netplay-profile?r1=${encodeURIComponent(myReg)}&r2=${encodeURIComponent(oppReg)}&cc1=${encodeURIComponent(myCc)}&cc2=${encodeURIComponent(oppCc)}&rtt=${encodeURIComponent(cachedPeerPing || 0)}`
+    )
       .then((r) => (r.ok ? r.json() : null))
       .then((data) => {
         if (data?.ok && data.profile && p2pEngineRef.current === engine) {

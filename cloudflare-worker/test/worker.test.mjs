@@ -304,4 +304,46 @@ test('Worker entrypoint /health & /api/voicebridge', async () => {
   assert.equal(vbRes.status, 200);
   const vbJson = await vbRes.json();
   assert.ok(vbJson.room && vbJson.session);
+
+  // /api/geo renvoie le code pays Cloudflare (request.cf.country)
+  const geoReq = new Request('https://example.workers.dev/api/geo');
+  geoReq.cf = { country: 'CM', city: 'Douala', continent: 'AF' };
+  const geoRes = await worker.fetch(geoReq, env);
+  assert.equal(geoRes.status, 200);
+  const geoJson = await geoRes.json();
+  assert.equal(geoJson.ok, true);
+  assert.equal(geoJson.countryCode, 'CM');
+
+  // /api/turn-credentials génère UDP + TCP coturn VPS quand VPS_TURN_SECRET est présent
+  resetTurnCacheForTest();
+  const vpsTurnRes = await handleTurnCredentialsRequest({ VPS_TURN_SECRET: 'test-secret-123' });
+  const vpsTurnJson = await vpsTurnRes.json();
+  assert.equal(vpsTurnJson.mode, 'vps-coturn+cloudflare-turn');
+  const vpsEntry = vpsTurnJson.iceServers.find((s) => Array.isArray(s.urls) && s.urls.some((u) => u.includes('2.24.63.111')));
+  assert.ok(vpsEntry);
+  assert.ok(vpsEntry.urls.some((u) => u.includes('transport=udp')));
+  assert.ok(vpsEntry.urls.some((u) => u.includes('transport=tcp')));
+});
+
+test('SignalingHubDO : /ws/match/:matchId relaye les trames binaires brutes 0x5A sans JSON', async () => {
+  const matchHub = new SignalingHubDO(createFakeDoCtx(), {});
+  const makeMatchWs = () => {
+    const sent = [];
+    let att = { channelType: 'match', uid: null };
+    const ws = {
+      sent,
+      serializeAttachment(v) { att = v; },
+      deserializeAttachment() { return att; },
+      send(raw) { sent.push(raw); },
+    };
+    matchHub.ctx.acceptWebSocket(ws, ['match']);
+    return ws;
+  };
+  const m1 = makeMatchWs();
+  const m2 = makeMatchWs();
+  const pkt = new Uint8Array([0x5a, 0x00, 0x01, 0x00, 0x00, 0x00, 0x10]);
+  await matchHub.webSocketMessage(m1, pkt.buffer);
+  assert.equal(m2.sent.length, 1);
+  assert.equal(m1.sent.length, 0);
+  assert.deepEqual(new Uint8Array(m2.sent[0]), pkt);
 });
