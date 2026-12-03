@@ -10,6 +10,7 @@ import { fetchDynamicTurnServers } from './rollbackP2P';
 const PROBE_STUN_SERVERS = [
   { urls: 'stun:stun.cloudflare.com:3478' },
   { urls: 'stun:stun.l.google.com:19302' },
+  { urls: 'stun:2.24.63.111:3478' },
 ];
 
 const CACHE_TTL_MS = 45000;
@@ -119,11 +120,8 @@ export class P2pLobbyProbe {
   }
 
   async _startInitiator(peerUid) {
-    const dynTurn = await Promise.race([
-      fetchDynamicTurnServers().catch(() => []),
-      new Promise((r) => setTimeout(() => r([]), 2500)),
-    ]);
-    const session = this._createSession(peerUid, true, dynTurn);
+    // Sonde lobby 100 % STUN-ONLY : mesure le vrai ping P2P Direct (sans jamais allouer TURN Europe)
+    const session = this._createSession(peerUid, true);
     try {
       const dc = session.pc.createDataChannel('csw-ping', {
         ordered: false,
@@ -140,11 +138,7 @@ export class P2pLobbyProbe {
   }
 
   async _startResponder(peerUid, offer) {
-    const dynTurn = await Promise.race([
-      fetchDynamicTurnServers().catch(() => []),
-      new Promise((r) => setTimeout(() => r([]), 2500)),
-    ]);
-    const session = this._createSession(peerUid, false, dynTurn);
+    const session = this._createSession(peerUid, false);
     session.pc.ondatachannel = (e) => {
       this._attachDataChannel(peerUid, session, e.channel);
     };
@@ -160,9 +154,9 @@ export class P2pLobbyProbe {
     }
   }
 
-  _createSession(peerUid, isInitiator, dynTurn = []) {
+  _createSession(peerUid, isInitiator) {
     const pc = new RTCPeerConnection({
-      iceServers: [...PROBE_STUN_SERVERS, ...(Array.isArray(dynTurn) ? dynTurn : [])],
+      iceServers: PROBE_STUN_SERVERS,
       bundlePolicy: 'max-bundle',
     });
     const session = {

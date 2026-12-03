@@ -26,19 +26,40 @@ export function classifyIceRouting({
   const ccB = normalizeCc(countryCodeB) || normalizeCc(regionB);
   const isLan = ccA === 'LAN' || ccB === 'LAN';
   const sameCountry = Boolean(ccA && ccB && ccA === ccB);
-  const routingMode = isLan || sameCountry ? 'same_country' : 'cross_country';
+  const confirmedCrossCountry = Boolean(!isLan && ccA && ccB && ccA !== ccB);
+  const routingMode = confirmedCrossCountry ? 'cross_country' : 'same_country';
 
   if (forceRelay) {
-    return { routingMode, sameCountry: routingMode === 'same_country', vpsRelayHoldMs: 0, cfRelayHoldMs: 0 };
+    return {
+      routingMode,
+      sameCountry: !confirmedCrossCountry,
+      useStunOnlyPhase1: false,
+      phase1TimeoutMs: 0,
+      vpsRelayHoldMs: 0,
+      cfRelayHoldMs: 0,
+    };
   }
-  if (isLan) {
-    return { routingMode: 'same_country', sameCountry: true, vpsRelayHoldMs: 900, cfRelayHoldMs: 2200 };
+  if (!confirmedCrossCountry) {
+    // Même pays (ou pays inconnu) : Phase 1 100 % STUN-ONLY (0 serveur TURN dans RTCPeerConnection)
+    // pour empêcher Chromium de nominer local-relay avant la perforation NAT directe Wi-Fi <-> 4G !
+    return {
+      routingMode: 'same_country',
+      sameCountry: true,
+      useStunOnlyPhase1: true,
+      phase1TimeoutMs: isLan ? 2000 : 3200,
+      vpsRelayHoldMs: 1400,
+      cfRelayHoldMs: 2600,
+    };
   }
-  if (sameCountry) {
-    return { routingMode: 'same_country', sameCountry: true, vpsRelayHoldMs: 1400, cfRelayHoldMs: 2600 };
-  }
-  // Pays différents (ou inconnus) : ne pas bloquer TURN Cloudflare/VPS pendant 4s
-  return { routingMode: 'cross_country', sameCountry: false, vpsRelayHoldMs: 0, cfRelayHoldMs: 0 };
+  // Pays différents confirmés : Cloudflare Global Anycast TURN + VPS Coturn immédiats (hold 0ms)
+  return {
+    routingMode: 'cross_country',
+    sameCountry: false,
+    useStunOnlyPhase1: false,
+    phase1TimeoutMs: 0,
+    vpsRelayHoldMs: 0,
+    cfRelayHoldMs: 0,
+  };
 }
 
 export function getRelayDelayForCandidate(candidateText = '', candidateUrl = '', routingConfig = {}, forceRelay = false) {

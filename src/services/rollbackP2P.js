@@ -11,9 +11,9 @@ import {
 
 function buildIceServers() {
   const servers = [
-    { urls: `stun:${VPS_TURN_IP}:3478` },
     { urls: 'stun:stun.cloudflare.com:3478' },
     { urls: 'stun:stun.l.google.com:19302' },
+    { urls: `stun:${VPS_TURN_IP}:3478` },
     { urls: 'stun:stun1.l.google.com:19302' },
   ];
   try {
@@ -342,8 +342,12 @@ export class RollbackP2PEngine {
   }
 
   _recordRttSample(rawRttMs, src = 'dc') {
-    // Ignorer les pics de file d'attente pendant l'envoi du savestate Frame 0 (évite un faux ping de 1200 ms sur 4G)
-    if (this.isSendingFrame0 && rawRttMs > 400) return;
+    // Ignorer les pics SCTP pendant et juste après l'envoi du savestate Frame 0 (drainage buffer 4G)
+    const sctpDraining =
+      this.isSendingFrame0 ||
+      (src === 'dc' && (this.reliableChannel?.bufferedAmount || 0) > 0) ||
+      (src === 'dc' && this._frame0FinishedAt && performance.now() - this._frame0FinishedAt < 1500);
+    if (sctpDraining && rawRttMs > 350) return;
     const clampedSrc = Math.max(1, Math.min(2500, Math.round(rawRttMs)));
     this.pathArbiter.recordRtt(src, clampedSrc);
     this._syncPathStatuses();
@@ -355,8 +359,8 @@ export class RollbackP2PEngine {
     // Un PONG en retard à cause d'un thread JS saturé (émulateur) n'est PAS de la latence réseau :
     // on le borne avec le RTT ICE réel mesuré par la pile réseau native (STUN consent), hors boucle JS.
     const iceRtt = Number(this.stats.iceRttMs || 0);
-    if (iceRtt > 0 && performance.now() - (this._iceRttAt || 0) < 6000 && rawRttMs > iceRtt * 2 + 60) {
-      rawRttMs = iceRtt + Math.min(60, Number(this.stats.loopLagMs || 0));
+    if (iceRtt > 0 && performance.now() - (this._iceRttAt || 0) < 6000 && rawRttMs > iceRtt * 1.45 + 45) {
+      rawRttMs = iceRtt + Math.min(45, Number(this.stats.loopLagMs || 0));
     }
     const clamped = Math.max(1, Math.min(2500, Math.round(rawRttMs)));
     this.rttSamples.push(clamped);
@@ -460,39 +464,34 @@ export class RollbackP2PEngine {
       fetchDynamicTurnServers(),
       new Promise((r) => setTimeout(() => r([]), 2500)),
     ]);
-    const iceServers = [...ICE_SERVERS, ...(Array.isArray(dynTurn) ? dynTurn : [])];
-    this._lastIceServers = iceServers;
+    const merged = [...ICE_SERVERS, ...(Array.isArray(dynTurn) ? dynTurn : [])];
+    const stunOnly = merged.filter((e) => !(e?.username && e?.credential));
+    const turnOnly = merged.filter((e) => Boolean(e?.username && e?.credential));
+    // En phase TURN, placer Cloudflare Anycast (94ms mesurés) avant Coturn VPS (202ms)
+    const cfTurns = turnOnly.filter((e) => !JSON.stringify(e.urls || '').includes(VPS_TURN_IP));
+    const vpsTurns = turnOnly.filter((e) => JSON.stringify(e.urls || '').includes(VPS_TURN_IP));
+    this._stunOnlyServers = stunOnly;
+    this._lastIceServers = [...stunOnly, ...cfTurns, ...vpsTurns];
+    const startStunOnly = !forceRelay && Boolean(this.routingConfig?.useStunOnlyPhase1);
+    this._turnEnabled = !startStunOnly;
+    const initialServers = startStunOnly ? this._stunOnlyServers : this._lastIceServers;
+
     this.pc = new RTCPeerConnection({
-      iceServers,
+      iceServers: initialServers,
       iceCandidatePoolSize: 6,
       iceTransportPolicy: forceRelay ? 'relay' : 'all',
       bundlePolicy: 'max-bundle',
       rtcpMuxPolicy: 'require',
     });
 
-    // Cascade ICE adaptative selon la distance :
-    // - SAME_COUNTRY : P2P direct immédiat (host/srflx IPv4+IPv6), relais retenus 1.4s (VPS) / 2.6s (CF) pour ne pas forcer TURN.
-    // - CROSS_COUNTRY : hold 0ms pour activer Cloudflare Global Anycast TURN + VPS Coturn immédiatement sans attendre.
+    // En Phase 1 STUN-only (même pays), aucun serveur TURN n'existe dans pc -> Chromium ne peut PAS
+    // allouer ni nominer local-relay avant la perforation NAT directe Wi-Fi (Cone) <-> 4G !
     this.pc.onicecandidate = (e) => {
       if (!e.candidate) return;
       const json = e.candidate.toJSON();
-      const text = String(json.candidate || '');
-      const delay = getRelayDelayForCandidate(text, e.url, this.routingConfig, forceRelay);
-      const sendNow = () => {
-        if (this.destroyed) return;
-        this.localCandidates.push(json);
-        this.onSignalIce?.(json);
-      };
-      if (delay <= 0) {
-        sendNow();
-        return;
-      }
-      setTimeout(() => {
-        if (this.destroyed || !this.pc) return;
-        const st = this.pc.iceConnectionState;
-        if (st === 'connected' || st === 'completed' || this.udpChannel?.readyState === 'open') return;
-        sendNow();
-      }, delay);
+      if (this.destroyed) return;
+      this.localCandidates.push(json);
+      this.onSignalIce?.(json);
     };
 
     // Bascule immédiate si l'appareil change d'interface (Wi-Fi <-> 4G <-> 5G) en plein match
@@ -568,16 +567,24 @@ export class RollbackP2PEngine {
       if ((s === 'disconnected' || s === 'failed') && !this.destroyed) {
         if (!this.disconnectedAtMs) this.disconnectedAtMs = performance.now();
         if (this.iceRestartTimer) clearTimeout(this.iceRestartTimer);
+        // Si Phase 1 STUN-only échoue immédiatement (double CGNAT symétrique), passer tout de suite en Phase 2 TURN !
+        if (s === 'failed' && !this._turnEnabled) {
+          this._upgradeToTurnFallback();
+          return;
+        }
         const restartDelay = s === 'failed' ? 500 : 1500;
         this.iceRestartTimer = setTimeout(() => {
           if (this.destroyed || !this.pc) return;
           const cur = this.pc.iceConnectionState;
           if (cur === 'disconnected' || cur === 'failed') {
-            // Relancer ICE en mode 'all' (P2P Direct + TURN UDP) — ne jamais bannir P2P Direct automatiquement !
             this.restartIceConnection({ forceRelay: false });
           }
         }, restartDelay);
       } else if (s === 'connected' || s === 'completed') {
+        if (this.turnFallbackTimer) {
+          clearTimeout(this.turnFallbackTimer);
+          this.turnFallbackTimer = null;
+        }
         if (this.iceRestartTimer) {
           clearTimeout(this.iceRestartTimer);
           this.iceRestartTimer = null;
@@ -622,21 +629,51 @@ export class RollbackP2PEngine {
     return null;
   }
 
+  _applyTurnConfigToPc(forceRelay = false) {
+    if (!this.pc || !this._lastIceServers || typeof this.pc.setConfiguration !== 'function') return;
+    this._turnEnabled = true;
+    try {
+      this.pc.setConfiguration({
+        iceServers: this._lastIceServers,
+        iceCandidatePoolSize: 6,
+        iceTransportPolicy: forceRelay ? 'relay' : 'all',
+        bundlePolicy: 'max-bundle',
+        rtcpMuxPolicy: 'require',
+      });
+    } catch {}
+  }
+
+  _schedulePhase2TurnFallback() {
+    if (this._turnEnabled || this.destroyed || !this.isHost) return;
+    if (this.turnFallbackTimer) clearTimeout(this.turnFallbackTimer);
+    const waitMs = Number(this.routingConfig?.phase1TimeoutMs || 3200);
+    this.turnFallbackTimer = setTimeout(() => {
+      this.turnFallbackTimer = null;
+      if (this.destroyed || !this.pc || this._turnEnabled) return;
+      const st = this.pc.iceConnectionState;
+      if (st === 'connected' || st === 'completed' || this.udpChannel?.readyState === 'open') return;
+      this._upgradeToTurnFallback();
+    }, waitMs);
+  }
+
+  async _upgradeToTurnFallback() {
+    if (this.destroyed || !this.pc || this._turnEnabled) return;
+    this._applyTurnConfigToPc(false);
+    if (this.isHost) {
+      this.onRelayButtonFallback?.({ syncType: 'ENABLE_TURN_FALLBACK' });
+      await this.restartIceConnection({ forceRelay: false });
+    } else {
+      this.onRelayButtonFallback?.({ syncType: 'ENABLE_TURN_FALLBACK' });
+    }
+  }
+
   /**
    * Relance ICE immédiatement (modèle VoiceBridge) ; si forceRelay=true, force Cloudflare Anycast TURN UDP.
    */
   async restartIceConnection({ forceRelay = false } = {}) {
     if (this.destroyed || !this.pc) return false;
-    if (forceRelay && typeof this.pc.setConfiguration === 'function' && this._lastIceServers) {
-      try {
-        this.pc.setConfiguration({
-          iceServers: this._lastIceServers,
-          iceCandidatePoolSize: 6,
-          iceTransportPolicy: 'relay',
-          bundlePolicy: 'max-bundle',
-          rtcpMuxPolicy: 'require',
-        });
-      } catch {}
+    if (forceRelay || !this._turnEnabled) {
+      this._applyTurnConfigToPc(Boolean(forceRelay));
     }
     if (!this.isHost) {
       this.onRelayButtonFallback?.({ syncType: 'REQUEST_OFFER', forceRelay: Boolean(forceRelay) });
@@ -664,6 +701,7 @@ export class RollbackP2PEngine {
   async acceptRenegotiateOffer(offer) {
     if (!this.pc || this.destroyed || !offer || this.processingRemoteDesc) return null;
     if (offer.ts && offer.ts <= this.lastRenegotiateTs) return null;
+    if (!this._turnEnabled) this._applyTurnConfigToPc(false);
     const offerCollision = this.makingOffer || this.pc.signalingState !== 'stable';
     if (offerCollision && !this.polite) return null;
     this.lastRenegotiateTs = offer.ts || Date.now();
@@ -724,6 +762,8 @@ export class RollbackP2PEngine {
       await this.pc.setRemoteDescription(new RTCSessionDescription(answer));
       this.hasRemoteDesc = true;
       await this.flushCandidates();
+      // Démarrer le compte à rebours Phase 1 (STUN-only P2P Direct) UNIQUEMENT après réception de la réponse P2
+      this._schedulePhase2TurnFallback();
     } finally {
       this.processingRemoteDesc = false;
     }
@@ -1173,6 +1213,15 @@ export class RollbackP2PEngine {
 
   handleRelayData(data) {
     if (!data) return;
+    if (data.syncType === 'ENABLE_TURN_FALLBACK') {
+      if (!this._turnEnabled) {
+        this._applyTurnConfigToPc(false);
+        if (this.isHost && this.udpChannel?.readyState !== 'open') {
+          this.restartIceConnection({ forceRelay: false });
+        }
+      }
+      return;
+    }
     if (data.syncType === 'REQUEST_OFFER') {
       if (this.isHost) {
         if (data.forceRelay) {
@@ -1469,6 +1518,7 @@ export class RollbackP2PEngine {
         this.pendingFrame0State = { stateBase64, syncFrame: cleanSyncFrame, syncGen: cleanGen };
       } finally {
         this.isSendingFrame0 = false;
+        this._frame0FinishedAt = performance.now();
       }
     };
 
@@ -1669,6 +1719,8 @@ export class RollbackP2PEngine {
     }
     this._netHandoverHandler = null;
     this._netHandoverTimer = null;
+    if (this.turnFallbackTimer) clearTimeout(this.turnFallbackTimer);
+    this.turnFallbackTimer = null;
     if (this.pingInterval) clearInterval(this.pingInterval);
     if (this.lagInterval) clearInterval(this.lagInterval);
     this.lagInterval = null;

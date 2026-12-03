@@ -10,12 +10,13 @@ test('classifyIceRouting : même pays priorise WebRTC direct, intercontinental l
   const sameCountry = classifyIceRouting({ countryCodeA: 'cm', countryCodeB: 'CM' });
   assert.equal(sameCountry.routingMode, 'same_country');
   assert.equal(sameCountry.sameCountry, true);
-  assert.equal(sameCountry.vpsRelayHoldMs, 1400);
-  assert.equal(sameCountry.cfRelayHoldMs, 2600);
+  assert.equal(sameCountry.useStunOnlyPhase1, true);
+  assert.equal(sameCountry.phase1TimeoutMs, 3200);
 
   const cross = classifyIceRouting({ countryCodeA: 'CM', countryCodeB: 'CA' });
   assert.equal(cross.routingMode, 'cross_country');
   assert.equal(cross.sameCountry, false);
+  assert.equal(cross.useStunOnlyPhase1, false);
   assert.equal(cross.vpsRelayHoldMs, 0);
   assert.equal(cross.cfRelayHoldMs, 0);
 

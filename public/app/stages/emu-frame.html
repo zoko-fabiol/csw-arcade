@@ -1619,7 +1619,7 @@
 
       requestDesyncRecovery(frame) {
         const now = performance.now();
-        if (now - this.lastDesyncRequestMs < 5000) return;
+        if (now - this.lastDesyncRequestMs < 20000) return;
         this.lastDesyncRequestMs = now;
         this.stats.syncStatus = 'RESYNC...';
         const buf = new ArrayBuffer(5);
@@ -1644,8 +1644,8 @@
               this.pendingHostChecksums.delete(f);
               if (localHash && hostHash && localHash !== hostHash) {
                 this.desyncStreak += 1;
-                // Auto-guérison éclair en 2 secondes (2 checksums consécutifs à 60f) au lieu de 16s !
-                if (this.desyncStreak >= 2) {
+                // Auto-guérison sur 3 checksums consécutifs divergents (évite les faux resyncs qui saturent la 4G)
+                if (this.desyncStreak >= 3) {
                   this.desyncStreak = 0;
                   this.requestDesyncRecovery(f);
                 }
@@ -1936,15 +1936,11 @@
               this.remoteFrameNums[rIdx] = f;
 
               // Toujours corriger si le masque reçu diffère de celui utilisé (même en cas de défaut initial)
-              if (prevUsedMask !== mask) {
-                if (delta <= this.MAX_ROLLBACK) {
-                  this.stats.mispredictions += 1;
-                  if (earliestMispredicted === -1 || f < earliestMispredicted) {
-                    earliestMispredicted = f;
-                  }
-                } else if (netplayPlayerIndex === 1) {
-                  // Pic de lag supérieur à la fenêtre rollback : demander un Auto-Resync propre (protégé par syncGen)
-                  this.requestDesyncRecovery(f);
+              // Ne JAMAIS déclencher d'envoi savestate 0xCC sur un simple pic 4G (> MAX_ROLLBACK) : seul le checksum 0xCB confirme une vraie désync !
+              if (prevUsedMask !== mask && delta <= this.MAX_ROLLBACK) {
+                this.stats.mispredictions += 1;
+                if (earliestMispredicted === -1 || f < earliestMispredicted) {
+                  earliestMispredicted = f;
                 }
               }
             } else {

@@ -1,4 +1,4 @@
-const SHELL_CACHE_NAME = 'csw-arcade-shell-v50-netplay-rocksolid';
+const SHELL_CACHE_NAME = 'csw-arcade-shell-v51-true-stun-p2p';
 const ENGINE_CACHE_NAME = 'csw-arcade-engine-v8';
 const ROMS_CACHE_NAME = 'csw-arcade-roms-v1';
 
