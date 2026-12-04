@@ -525,6 +525,8 @@ export default function App() {
     const closeMatchEdge = firebaseFightcadeService.openMatchEdgeChannel(challengeId, {
       // Pays de l'adversaire : le Worker place la salle de relais au point le plus équitable entre les deux joueurs
       peerCountryCode: oppCc,
+      // Centre de données Cloudflare réel de l'adversaire (plus précis que le pays : dépend de son opérateur)
+      peerEdgeColo: firebaseFightcadeService.getPeerEdgeColo(opponentUid),
       onBinary: (buf) => engine.handleMatchEdgeBinary(buf),
       onJson: (msg) => {
         if (msg?.syncType) engine.handleRelayData(msg);

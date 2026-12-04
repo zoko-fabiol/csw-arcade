@@ -383,7 +383,7 @@ test('SignalingHubDO : /ws/match/:matchId relaye les trames binaires brutes 0x5A
   assert.deepEqual(new Uint8Array(m2.sent[0]), pkt);
 });
 
-test('matchPlacement : salle placée entre les deux joueurs (minimax RTT)', async () => {
+test('matchPlacement : salle placée sur la route la plus courte entre les deux joueurs', async () => {
   const { zoneForCountry, pickLocationHint } = await import('../src/matchPlacement.js');
   assert.equal(zoneForCountry('CM'), 'wafr');
   assert.equal(zoneForCountry('FR'), 'weur');
@@ -409,6 +409,41 @@ test('Worker : /ws/match/:matchId passe un locationHint calculé depuis cf.count
   assert.equal(env._hubGets.length, 1);
   assert.equal(env._hubGets[0].name, 'match:abc123');
   assert.deepEqual(env._hubGets[0].opts, { locationHint: 'weur' });
+});
+
+test('matchPlacement : le centre de données réel (cf.colo / ?pcolo=) prime sur le pays', async () => {
+  const { zoneForColo, locationHintForMatchRequest } = await import('../src/matchPlacement.js');
+  assert.equal(zoneForColo('JNB'), 'afr');
+  assert.equal(zoneForColo('cdg'), 'weur');
+  assert.equal(zoneForColo('LOS'), 'wafr');
+  assert.equal(zoneForColo('XXX'), null);
+  assert.equal(zoneForColo('not-a-colo'), null);
+  const hintFor = (cf, qs) => {
+    const url = new URL(`https://example.workers.dev/ws/match/m1?${qs}`);
+    return locationHintForMatchRequest({ cf }, url);
+  };
+  // Deux joueurs à Douala entrant tous deux par Johannesburg : la salle va en Afrique, pas en Europe
+  assert.equal(hintFor({ country: 'CM', colo: 'JNB' }, 'pcc=CM&pcolo=JNB'), 'afr');
+  // Sans pcolo (ancien client), l'adversaire est estimé par son pays
+  assert.equal(hintFor({ country: 'CM', colo: 'JNB' }, 'pcc=FR'), 'weur');
+  // Colo inconnu : repli sur le pays
+  assert.equal(hintFor({ country: 'CM', colo: 'ZZZ' }, 'pcc=CM'), 'weur');
+  // Paris <-> Lagos : Europe de l'Ouest
+  assert.equal(hintFor({ country: 'FR', colo: 'CDG' }, 'pcolo=LOS'), 'weur');
+  // Johannesburg <-> Paris : sur la route (Europe), pas à Dubaï « à mi-distance » (somme 175 ms contre 250 ms)
+  assert.equal(hintFor({ country: 'CM', colo: 'JNB' }, 'pcolo=CDG'), 'weur');
+  // Tokyo <-> Los Angeles : un des deux bouts (somme égale), jamais l'Europe
+  assert.notEqual(hintFor({ country: 'JP', colo: 'NRT' }, 'pcolo=LAX'), 'weur');
+});
+
+test('Worker : /api/geo renvoie le centre de données Cloudflare d\'entrée', async () => {
+  const env = createTestEnv();
+  const req = new Request('https://example.workers.dev/api/geo');
+  Object.defineProperty(req, 'cf', { value: { country: 'CM', city: 'Douala', continent: 'AF', colo: 'JNB' } });
+  const res = await worker.fetch(req, env);
+  const body = await res.json();
+  assert.equal(body.countryCode, 'CM');
+  assert.equal(body.colo, 'JNB');
 });
 
 test('Worker : /api/netplay-report valide, nettoie et écrit dans Analytics Engine', async () => {

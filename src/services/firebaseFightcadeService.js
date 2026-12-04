@@ -114,6 +114,9 @@ class FirebaseFightcadeService {
     this.peerPingListeners = new Set();
     this._pendingProbeUids = new Set();
     this.knownUserCountries = new Map(); // uid -> countryCode (ex: 'CM', 'FR', 'CA')
+    // uid -> centre de données Cloudflare d'entrée (ex: 'JNB', 'CDG') : placement réel de la salle de match
+    this.knownUserColos = new Map();
+    this.detectedEdgeColo = null;
     this.matchSocket = null;
     this.matchSocketId = null;
 
@@ -148,6 +151,19 @@ class FirebaseFightcadeService {
             if (this.identity?.uid) {
               this.knownUserCountries.set(this.identity.uid, geo.countryCode);
             }
+            this.refreshAllPresences();
+          }
+        })
+        .catch(() => {});
+      // Centre de données Cloudflare par lequel CE joueur entre réellement (dépend de l'opérateur, pas du pays) :
+      // partagé dans la présence pour que la salle de match soit placée sur la route la plus courte entre les joueurs.
+      fetch(cfGeoUrl)
+        .then((r) => (r.ok ? r.json() : null))
+        .then((geo) => {
+          const colo = String(geo?.colo || '').trim().toUpperCase();
+          if (/^[A-Z]{3}$/.test(colo) && colo !== this.detectedEdgeColo) {
+            this.detectedEdgeColo = colo;
+            if (this.identity?.uid) this.knownUserColos.set(this.identity.uid, colo);
             this.refreshAllPresences();
           }
         })
@@ -354,6 +370,7 @@ class FirebaseFightcadeService {
         const cc = data.challenge.fromCountryCode || (String(data.challenge.fromRegion).length <= 3 ? data.challenge.fromRegion : null);
         if (cc) this.knownUserCountries.set(data.challenge.fromUid, String(cc).toUpperCase());
       }
+      this._rememberPeerColo(data.challenge.fromUid, data.challenge.fromEdgeColo);
       if (data.challenge.fromUid !== this.identity.uid) {
         this.incomingChallengeListeners.forEach((cb) => {
           try { cb([data.challenge]); } catch {}
@@ -561,6 +578,15 @@ class FirebaseFightcadeService {
     return uid ? this.knownUserCountries.get(uid) || null : null;
   }
 
+  _rememberPeerColo(uid, colo) {
+    const clean = String(colo || '').trim().toUpperCase();
+    if (uid && /^[A-Z]{3}$/.test(clean)) this.knownUserColos.set(uid, clean);
+  }
+
+  getPeerEdgeColo(uid) {
+    return uid ? this.knownUserColos.get(uid) || null : null;
+  }
+
   getCachedPeerPing(uid) {
     if (!uid) return null;
     const entry = this.peerPings.get(uid);
@@ -591,8 +617,9 @@ class FirebaseFightcadeService {
     }
   }
 
-  openMatchEdgeChannel(challengeId, { onBinary, onJson, onOpen, peerCountryCode = '' } = {}) {
+  openMatchEdgeChannel(challengeId, { onBinary, onJson, onOpen, peerCountryCode = '', peerEdgeColo = '' } = {}) {
     const pcc = /^[A-Za-z]{2}$/.test(String(peerCountryCode || '')) ? String(peerCountryCode).toUpperCase() : '';
+    const pcolo = /^[A-Za-z]{3}$/.test(String(peerEdgeColo || '')) ? String(peerEdgeColo).toUpperCase() : '';
     this.closeMatchEdgeChannel();
     if (typeof window === 'undefined' || !challengeId) return () => {};
     this.matchSocketId = challengeId;
@@ -601,7 +628,7 @@ class FirebaseFightcadeService {
     const connectMatchWs = () => {
       if (this.matchSocketId !== challengeId) return;
       try {
-        const url = `wss://csw-arcade-signaling.clausephwandji044.workers.dev/ws/match/${encodeURIComponent(challengeId)}?uid=${encodeURIComponent(this.identity?.uid || '')}${pcc ? `&pcc=${pcc}` : ''}`;
+        const url = `wss://csw-arcade-signaling.clausephwandji044.workers.dev/ws/match/${encodeURIComponent(challengeId)}?uid=${encodeURIComponent(this.identity?.uid || '')}${pcc ? `&pcc=${pcc}` : ''}${pcolo ? `&pcolo=${pcolo}` : ''}`;
         const sock = new WebSocket(url);
         sock.binaryType = 'arraybuffer';
         this.matchSocket = sock;
@@ -1194,6 +1221,7 @@ class FirebaseFightcadeService {
       countryCode: this.detectedGeo?.countryCode || null,
       countryName: this.detectedGeo?.countryName || '',
       city: this.detectedGeo?.city || '',
+      edgeColo: this.detectedEdgeColo || null,
       rank: this.identity.rank || 'D',
       photoURL: this.identity.photoURL || null,
       isAuthenticated: Boolean(this.identity.isAuthenticated),
@@ -1274,6 +1302,7 @@ class FirebaseFightcadeService {
       for (const u of list) {
         const cc = u?.countryCode || (u?.region && String(u.region).length <= 3 ? u.region : null);
         if (u?.uid && cc) this.knownUserCountries.set(u.uid, String(cc).toUpperCase());
+        this._rememberPeerColo(u?.uid, u?.edgeColo);
       }
       cb(list);
     };
@@ -1503,6 +1532,7 @@ class FirebaseFightcadeService {
       fromName: this.identity.name,
       fromRank: this.identity.rank || 'B',
       fromCountryCode: this.detectedGeo?.countryCode || null,
+      fromEdgeColo: this.detectedEdgeColo || null,
       fromRegion: this.detectedGeo?.countryCode || this.identity.region || null,
       toUid: targetUser.uid,
       toName: targetUser.name,

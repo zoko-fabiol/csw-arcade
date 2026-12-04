@@ -52,6 +52,8 @@ export default {
           countryName: cf.country || '',
           city: cf.city || '',
           continent: cf.continent || '',
+          // Centre de données Cloudflare par lequel ce joueur entre réellement (placement des salles de match)
+          colo: cf.colo ? String(cf.colo).toUpperCase().slice(0, 3) : '',
           edge: true,
         },
         { headers: { ...cors, 'Cache-Control': 'no-store' } }

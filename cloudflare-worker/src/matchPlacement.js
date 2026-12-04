@@ -3,8 +3,8 @@
  *
  * Sans indication, Cloudflare crée le Durable Object près du PREMIER joueur qui se connecte :
  * pour un match Douala <-> Paris, le relais peut finir loin du second joueur.
- * On choisit ici la région Durable Object qui minimise le PIRE trajet des deux joueurs (minimax),
- * à partir d'une matrice de RTT approximative entre grandes zones réseau.
+ * On choisit ici la région Durable Object sur la route la plus courte entre les deux joueurs (somme des
+ * deux trajets minimale), à partir d'une matrice de RTT approximative entre grandes zones réseau.
  *
  * Les zones « wafr » (Afrique du Nord/Ouest/Centrale) et « sas » (Asie du Sud) n'existent pas comme
  * régions Durable Object : leur trafic transite surtout par l'Europe (wafr) ou Dubaï/Singapour (sas).
@@ -35,6 +35,43 @@ const COUNTRY_ZONE = (() => {
 })();
 
 const CONTINENT_ZONE = { EU: 'weur', NA: 'enam', SA: 'sam', AS: 'apac', OC: 'oc', AF: 'wafr', AN: 'oc' };
+
+// Centre de données Cloudflare (code IATA de `request.cf.colo`) -> zone réseau.
+// Le pays ne suffit pas : un même pays entre chez Cloudflare par des villes très différentes selon l'opérateur
+// (mesuré : Wi-Fi à Douala -> JNB Johannesburg, alors que « Cameroun » était supposé passer par l'Europe).
+// Ce qui compte pour la salle de match, c'est le trajet colo d'entrée -> région Durable Object sur le réseau Cloudflare.
+const ZONE_COLOS = {
+  wnam: 'SEA PDX SFO SJC OAK LAX SAN SNA LAS PHX TUS DEN SLC YVR YYC YEG ABQ SMF FAT ANC HNL BOI RNO GEG',
+  enam: 'IAD EWR JFK LGA BOS ATL MIA FLL TPA MCO JAX ORD DFW IAH AUS SAT YYZ YUL YOW YHZ YWG CLT PHL PIT CLE CMH DTW IND MCI MSP STL MEM BNA RIC ORF RDU BUF OMA OKC CHS SDF MEX QRO GDL MTY PTY SJO SJU GUA SAP TGU MGA SAL SDQ KIN NAS PAP POS BGI CUR',
+  sam: 'GRU GIG VCP POA CWB FOR REC SSA BEL MAO BSB CNF FLN GYN EZE AEP COR NQN SCL ARI LIM BOG MDE CLO BAQ UIO GYE CCS ASU MVD LPB VVI GEO PBM CAY',
+  weur: 'LHR LGW MAN EDI BHX DUB ORK CDG ORY MRS LYS TLS BOD NCE AMS RTM BRU LUX FRA DUS HAM MUC BER TXL STR CGN ZRH GVA BSL VIE MAD BCN VLC AGP LIS OPO MXP LIN FCO PMO NAP CPH OSL BGO ARN GOT HEL KEF MLA',
+  eeur: 'WAW KRK PRG BUD OTP CLJ SOF ATH SKG IST ESB ADB KBP KIV RIX TLL VNO ZAG BEG LJU SKP TIA TBS EVN GYD ALA NQZ TAS DME SVO LED KZN SVX OVB KJA MSQ BTS LCA',
+  me: 'DXB AUH DOH BAH KWI MCT RUH JED DMM AMM BEY TLV HFA BGW BSR EBL NJF ISU CAI HBE',
+  wafr: 'LOS ABV ACC DKR ABJ OUA COO LFW BKO NIM DLA NSI LBV SSG CMN RBA RAK ALG ORN TUN TIP NKC CKY FNA ROB BJL NDJ BGF BZV PNR',
+  afr: 'JNB CPT DUR PLZ NBO MBA KGL DAR EBB ADD MPM HRE LUN GBE WDH TNR MRU RUN LAD FIH JUB BJM LLW',
+  sas: 'BOM DEL MAA BLR HYD CCU AMD COK NAG PAT IXC KHI LHE ISB CMB KTM DAC CGP MLE PBH',
+  apac: 'SIN KUL JHB PEN BKK CNX HKT SGN HAN DAD MNL CEB CGK SUB DPS HKG TPE KHH NRT HND KIX FUK OKA CTS ICN PUS MFM PNH RGN VTE ULN PEK PVG SHA CAN SZX CTU XIY',
+  oc: 'SYD MEL BNE PER ADL CBR HBA DRW AKL WLG CHC NOU PPT NAN SUV GUM POM',
+};
+
+const COLO_ZONE = (() => {
+  const map = new Map();
+  for (const [zone, list] of Object.entries(ZONE_COLOS)) {
+    for (const code of list.split(/\s+/)) map.set(code, zone);
+  }
+  return map;
+})();
+
+function cleanColo(raw) {
+  const s = String(raw || '').trim().toUpperCase();
+  return /^[A-Z]{3}$/.test(s) ? s : '';
+}
+
+/** Zone réseau d'après le centre de données Cloudflare d'entrée (null si code inconnu). */
+export function zoneForColo(colo) {
+  const code = cleanColo(colo);
+  return code ? COLO_ZONE.get(code) || null : null;
+}
 
 // RTT typiques (ms) d'une zone joueur vers une région Durable Object. Ordre des colonnes = DO_HINTS.
 //                 wnam enam  sam weur eeur   me  afr apac   oc
@@ -72,7 +109,11 @@ export function zoneForCountry(cc, cf = null) {
 }
 
 /**
- * Région Durable Object minimisant le pire RTT des deux joueurs (égalité : somme la plus faible).
+ * Région Durable Object minimisant la SOMME des deux trajets (égalité : le pire trajet le plus court).
+ * Avec un relais, les inputs de A vont A -> salle -> B et ceux de B font l'inverse : le ping de bout en bout vaut
+ * RTT(A, salle) + RTT(salle, B) pour LES DEUX joueurs. Il est donc toujours équilibré ; ce qu'il faut minimiser,
+ * c'est la somme, c'est-à-dire placer la salle sur la route la plus courte entre eux (minimiser le pire trajet
+ * envoyait par ex. Johannesburg <-> Paris à Dubaï : 250 ms au lieu de 175 ms).
  * Retourne null si aucune zone n'est connue (Cloudflare garde alors son placement par défaut).
  */
 export function pickLocationHint(zoneA, zoneB) {
@@ -89,7 +130,7 @@ export function pickLocationHint(zoneA, zoneB) {
     const rb = RTT[zb][i];
     const worst = Math.max(ra, rb);
     const sum = ra + rb;
-    if (worst < bestWorst || (worst === bestWorst && sum < bestSum)) {
+    if (sum < bestSum || (sum === bestSum && worst < bestWorst)) {
       best = DO_HINTS[i];
       bestWorst = worst;
       bestSum = sum;
@@ -98,10 +139,14 @@ export function pickLocationHint(zoneA, zoneB) {
   return best;
 }
 
-/** Calcule le locationHint d'une salle de match à partir de la requête WebSocket entrante. */
+/**
+ * Calcule le locationHint d'une salle de match à partir de la requête WebSocket entrante.
+ * Joueur qui se connecte : son vrai centre de données d'entrée (`cf.colo`), sinon son pays.
+ * Adversaire : son centre de données d'entrée transmis par le client (`?pcolo=`), sinon son pays (`?pcc=`).
+ */
 export function locationHintForMatchRequest(request, url) {
   const cf = request.cf || {};
-  const selfZone = zoneForCountry(cf.country, cf);
-  const peerZone = zoneForCountry(url.searchParams.get('pcc'));
+  const selfZone = zoneForColo(cf.colo) || zoneForCountry(cf.country, cf);
+  const peerZone = zoneForColo(url.searchParams.get('pcolo')) || zoneForCountry(url.searchParams.get('pcc'));
   return pickLocationHint(selfZone, peerZone);
 }

@@ -1865,6 +1865,8 @@ export function UnifiedStageModal({
                   /{p2pStats.diag.remoteAdv} vs local {p2pStats.currentFrame ?? '?'} · délai moteur {p2pStats.diag.engineDelay}f
                   {' '}· mispred {p2pStats.diag.mispred} · ack {p2pStats.diag.ack} · RTT dc {String(p2pStats.diag.rtt?.dc)}
                   {' '}/ cf {String(p2pStats.diag.rtt?.['cf-match'])} / vps {String(p2pStats.diag.rtt?.['vps-ws'])}
+                  {' '}· Cloudflare {firebaseFightcadeService.detectedEdgeColo || '?'} ↔{' '}
+                  {firebaseFightcadeService.getPeerEdgeColo?.(session?.opponentUid) || '?'}
                 </div>
               )}
               <div className="grid grid-cols-2 gap-1.5 pt-1">
