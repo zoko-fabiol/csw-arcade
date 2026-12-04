@@ -1068,6 +1068,9 @@ export class RollbackP2PEngine {
       engineDelay: Number(emuStats.inputDelayEngine ?? -1),
       ack: Number(emuStats.peerAckSupport || 0),
       mispred: Number(emuStats.mispredictions || 0),
+      tsWait: Number(emuStats.timeSyncWaitFrames || 0),
+      stallMs: Math.round(Number(emuStats.stallMs || 0)),
+      netCuts: Number(emuStats.netInterruptions || 0),
       rtt: Object.fromEntries(
         Object.entries(this.pathArbiter?.paths || {}).map(([k, p]) => [k, p.open ? (p.rttMs ?? '?') : 'x'])
       ),

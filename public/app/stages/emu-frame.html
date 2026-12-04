@@ -974,10 +974,39 @@
         this.lastRxSeq = -1;
         this.smoothedLocalAdv = 0;
         this.smoothedRemoteAdv = 0;
-        this.paceHoldCounter = 0;
-        this.catchUpCooldown = 0;
         this.stallHoldSinceMs = 0;
         this.stallResendCounter = 0;
+
+        // Synchronisation du temps façon GGPO (timesync.cpp) : moyenne de l'avantage de frame local et distant sur
+        // 40 frames ; seul le joueur EN AVANCE attend (jamais d'accélération / double frame côté retard), plafonné à
+        // 9 frames. L'attente est étalée (1 frame retenue tous les 3 ticks) au lieu d'un gel d'un bloc.
+        // Écart à partir de 2 frames et décision possible toutes les 60 frames (GGPO : 3 et 240) : simulé sur 4G avec
+        // à-coups du téléphone, cela remplace la plupart des gels groupés à l'horizon de rollback par des attentes étalées.
+        this.TS_WINDOW = 40;
+        this.TS_MIN_FRAME_ADVANTAGE = 2;
+        this.TS_MAX_FRAME_ADVANTAGE = 9;
+        this.TS_RECOMMENDATION_INTERVAL = 60;
+        this.TS_HOLD_PERIOD = 3; // 1 frame retenue tous les N ticks pendant une attente
+        this.tsLocalAdv = new Float32Array(this.TS_WINDOW);
+        this.tsRemoteAdv = new Float32Array(this.TS_WINDOW);
+        this.tsSamples = 0;
+        this.tsNextCheckFrame = 0;
+        this.tsWaitDebt = 0;
+        this.tsWaitTick = 0;
+
+        // Coupure réseau façon GGPO : au-delà de 750 ms de gel on l'affiche (« connexion instable »), au-delà de
+        // 15 s l'adversaire est considéré comme déconnecté (même délai de grâce que le serveur VPS pour une reconnexion).
+        // Jamais de jeu « à l'aveugle » au-delà de l'horizon de rollback.
+        this.NET_INTERRUPT_MS = 750;
+        this.NET_DISCONNECT_MS = 15000;
+        this.netWaitShown = false;
+        this.netWaitMuted = false;
+        this.peerTimeoutNotified = false;
+        this.lastOwnTickMs = 0;
+        // Renvoi forcé : si aucun paquet n'est parti depuis 200 ms (onglet ralenti, gel, pause), on renvoie le dernier.
+        this.KEEPALIVE_MS = 200;
+        this.lastSendMs = 0;
+        this.keepaliveTimer = null;
 
         this.isRunning = false;
         this.matchAborted = false;
@@ -1043,7 +1072,6 @@
         this.savestates = new Array(this.SNAP_RING_SIZE);
         this.savestateLengths = new Int32Array(this.SNAP_RING_SIZE);
         this.savestateFrames = new Int32Array(this.SNAP_RING_SIZE).fill(-1);
-        this.stallCooldownUntilMs = 0;
 
         this.localChecksums = new Uint32Array(this.BUFFER_SIZE);
         this.localChecksumFrames = new Int32Array(this.BUFFER_SIZE).fill(-1);
@@ -1082,6 +1110,8 @@
           holeFillFrames: 0,
           stallMs: 0,
           desyncRequests: 0,
+          timeSyncWaitFrames: 0,
+          netInterruptions: 0,
         };
 
         this.gm = null;
@@ -1222,10 +1252,14 @@
         this.lastTickMs = performance.now();
         this.smoothedLocalAdv = 0;
         this.smoothedRemoteAdv = 0;
-        this.paceHoldCounter = 0;
-        this.catchUpCooldown = 0;
         this.stallHoldSinceMs = 0;
         this.stallResendCounter = 0;
+        this.tsSamples = 0;
+        this.tsWaitDebt = 0;
+        this.tsWaitTick = 0;
+        this.tsNextCheckFrame = cleanFrame + this.TS_WINDOW;
+        this.peerTimeoutNotified = false;
+        this.setNetWaitOverlay(false);
         this.stats.currentFrame = cleanFrame;
         this.stats.syncStatus = '100%';
       }
@@ -1456,6 +1490,78 @@
         this.autoHealEnabled = Boolean(enabled);
       }
 
+      // GGPO TimeSync::advance_frame : mémorise l'avantage local (positif = on est en avance) et celui annoncé par le pair
+      recordTimeSync(localAdv, remoteAdv) {
+        const i = this.currentFrame % this.TS_WINDOW;
+        this.tsLocalAdv[i] = localAdv;
+        this.tsRemoteAdv[i] = remoteAdv;
+        this.tsSamples += 1;
+      }
+
+      timeSyncAverages() {
+        let l = 0;
+        let r = 0;
+        for (let i = 0; i < this.TS_WINDOW; i++) {
+          l += this.tsLocalAdv[i];
+          r += this.tsRemoteAdv[i];
+        }
+        return { local: l / this.TS_WINDOW, remote: r / this.TS_WINDOW };
+      }
+
+      // GGPO TimeSync::recommend_frame_wait_duration : seul celui que les DEUX joueurs voient en avance attend,
+      // de la moitié de l'écart (l'autre moitié est « rattrapée » par le fait que le pair, lui, continue d'avancer).
+      recommendFrameWait() {
+        if (this.tsSamples < this.TS_WINDOW) return 0;
+        const { local, remote } = this.timeSyncAverages();
+        if (local <= remote) return 0;
+        const sleepFrames = Math.round((local - remote) / 2);
+        if (sleepFrames < this.TS_MIN_FRAME_ADVANTAGE) return 0;
+        return Math.min(sleepFrames, this.TS_MAX_FRAME_ADVANTAGE);
+      }
+
+      // Bandeau « connexion instable » dans l'écran de jeu + coupure du son pendant le gel (pas de bourdonnement)
+      setNetWaitOverlay(visible, secondsLeft = 0) {
+        if (!visible) {
+          if (this.netWaitShown) {
+            this.netWaitShown = false;
+            const el = document.getElementById('csw-net-wait');
+            if (el) el.style.display = 'none';
+          }
+          if (this.netWaitMuted) {
+            this.netWaitMuted = false;
+            this.setSyncWaitMute(false);
+          }
+          return;
+        }
+        let el = document.getElementById('csw-net-wait');
+        if (!el) {
+          el = document.createElement('div');
+          el.id = 'csw-net-wait';
+          el.setAttribute('role', 'status');
+          el.style.cssText =
+            'position:fixed;left:50%;top:12px;transform:translateX(-50%);z-index:99999;padding:8px 14px;' +
+            'border-radius:10px;background:rgba(10,10,10,.85);border:1px solid rgba(251,191,36,.6);color:#fde68a;' +
+            'font:600 13px/1.3 system-ui,sans-serif;pointer-events:none;text-align:center;max-width:90vw';
+          document.body.appendChild(el);
+        }
+        el.textContent = `📶 Connexion instable — en attente de l'adversaire… (${Math.max(0, Math.ceil(secondsLeft))} s)`;
+        el.style.display = 'block';
+        if (!this.netWaitShown) {
+          this.netWaitShown = true;
+          this.stats.netInterruptions += 1;
+        }
+        if (!this.netWaitMuted && !this.syncMuted) {
+          this.netWaitMuted = true;
+          this.setSyncWaitMute(true);
+        }
+      }
+
+      keepaliveTick() {
+        if (this.matchAborted || !this.isRunning || netplayPlayerIndex === 2 || !this.isActive()) return;
+        if (performance.now() - this.lastSendMs < this.KEEPALIVE_MS) return;
+        this.send0x5APacket(Math.max(0, this.lastScheduledLocalFrame));
+      }
+
       restoreSnapshot(frame) {
         if (isHeavy3dCore(currentCoreName)) return -1;
         this.gm = this.gm || window.EJS_emulator?.gameManager;
@@ -1560,6 +1666,7 @@
         view.setUint8(32, this.INPUT_DELAY & 0x0f);
         view.setUint8(33, this.syncGen & 0xff);
 
+        this.lastSendMs = performance.now();
         sendDirectGgpoBuffer(buf);
       }
 
@@ -1946,6 +2053,12 @@
           if (view.byteLength >= 33) {
             this.peerReportedAdvantage = view.getInt8(31);
             peerInputDelay = view.getUint8(32) & 0x0f;
+            // Même délai d'input des deux côtés : chacun le calcule d'après SON ping, et le délai de l'un fixe la profondeur
+            // de rollback de l'autre. On s'aligne donc sur le plus grand des deux (jamais de baisse : convergence en 1 paquet).
+            // Monter le délai en cours de partie est sans risque : stepOneFrame ne réécrit jamais une frame déjà envoyée.
+            if (!this.manualInputDelay && peerInputDelay > this.INPUT_DELAY && peerInputDelay <= 8 && !isHeavy3dCore(currentCoreName)) {
+              this.INPUT_DELAY = peerInputDelay;
+            }
           } else if (view.byteLength >= 24) {
             this.peerReportedAdvantage = view.getInt8(23);
           }
@@ -2664,7 +2777,14 @@
         }
 
         // 4. Horloge VSync-Locked 60 Hz (zéro beat-stutter sur écran 60 Hz) + accumulateur fractionnaire pur sur 90/120/144 Hz
-        const peerActive = this.hasRemotePeer && now - this.lastRemotePacketMs < 3000;
+        // Notre propre boucle était arrêtée (pause, onglet masqué) : le silence du pair ne compte qu'à partir de la reprise.
+        if (this.lastOwnTickMs && now - this.lastOwnTickMs > 500) {
+          this.silenceRefMs = now;
+          this.stallHoldSinceMs = 0;
+        }
+        this.lastOwnTickMs = now;
+        const peerSilenceMs = now - Math.max(this.lastRemotePacketMs || 0, this.silenceRefMs || 0);
+        const peerActive = this.hasRemotePeer && peerSilenceMs < 3000;
         if (!this.lastTickMs) this.lastTickMs = now;
         const dt = Math.max(0, Math.min(50, now - this.lastTickMs));
         this.lastTickMs = now;
@@ -2684,73 +2804,70 @@
           this.accumulatorMs -= this.FRAME_TIME_MS;
         }
 
-        // 5. Lissage de l'avantage de frame (Time-Sync symétrique Fightcade 2/GGPO).
-        // Sur 4G les paquets arrivent par rafales : entre deux rafales, « frame locale - dernière frame reçue » montait
-        // en dents de scie (+1 par frame) et le lissage nerveux (18 %/tick) déclenchait sauts et doublements de frame
-        // en continu (saccades). On extrapole donc l'avancée du pair depuis le dernier paquet (bornée à 6 frames) et on
-        // lisse sur ~0,4 s. Le même estimateur est envoyé au pair (octet 31) pour que les deux côtés restent cohérents.
+        // 5. Avantage de frame (GGPO UdpProtocol::SetLocalFrameNumber) : frame locale - frame estimée du pair.
+        // Sur 4G les paquets arrivent par rafales : on extrapole l'avancée du pair depuis le dernier paquet (bornée à
+        // 6 frames). Le même estimateur est envoyé au pair (octet 31) : les deux côtés comparent des valeurs cohérentes.
         const sincePktFrames = (now - this.lastRemotePacketMs) / this.FRAME_TIME_MS - 1;
+        const peerFresh = this.hasRemotePeer && peerSilenceMs < this.NET_INTERRUPT_MS;
         const peerExtrap = peerActive ? Math.max(0, Math.min(6, sincePktFrames)) : 0;
         const rawLocalAdv = peerActive ? this.currentFrame - (this.remoteFrameAdvancement + peerExtrap) : 0;
         this.estLocalAdv = rawLocalAdv;
         const rawRemoteAdv = peerActive ? (this.peerReportedAdvantage || 0) : 0;
+        // Valeurs lissées : affichage du panneau seulement (la décision utilise les moyennes GGPO sur 40 frames)
         this.smoothedLocalAdv = this.smoothedLocalAdv * 0.93 + rawLocalAdv * 0.07;
         this.smoothedRemoteAdv = this.smoothedRemoteAdv * 0.93 + rawRemoteAdv * 0.07;
-        const smoothedRift = peerActive ? (this.smoothedLocalAdv - this.smoothedRemoteAdv) * 0.5 : 0;
-        this.stats.smoothedRift = Math.round(smoothedRift * 10) / 10;
+        this.stats.smoothedRift = Math.round((this.smoothedLocalAdv - this.smoothedRemoteAdv) * 5) / 10;
 
-        // 5A. Garde d'horizon Rollback GGPO : ne JAMAIS avancer plus loin que ce que le rollback sait corriger.
-        // Au-delà de MAX_ROLLBACK frames non confirmées, une mauvaise prédiction devient définitive (désync silencieuse :
-        // chaque appareil joue alors SON propre match). On attend donc le pair, comme Fightcade/GGPO.
-        const effectiveHorizon = this.MAX_ROLLBACK;
+        // 5A. Barrière de prédiction GGPO : ne JAMAIS avancer plus loin que ce que le rollback sait corriger.
+        // Au-delà de MAX_ROLLBACK frames non confirmées, une mauvaise prédiction deviendrait définitive (désync : chaque
+        // appareil jouerait SON propre match). On attend le pair — sans limite de temps tant qu'il n'est pas déclaré
+        // déconnecté : à son retour, la redondance acquittée (jusqu'à 60 frames) rattrape les inputs manquants sans resync.
         const unconfirmedFrames = this.currentFrame - this.contiguousConfirmedRemoteFrame;
-        if (
-          peerActive &&
-          !isHeavy3dCore(currentCoreName) &&
-          this.currentFrame >= 60 &&
-          now >= (this.stallCooldownUntilMs || 0) &&
-          unconfirmedFrames >= effectiveHorizon
-        ) {
+        if (!isHeavy3dCore(currentCoreName) && unconfirmedFrames >= this.MAX_ROLLBACK) {
           if (!this.stallHoldSinceMs) this.stallHoldSinceMs = now;
+          // Renvoi de nos inputs pendant l'attente : si c'est le pair qui nous attend aussi, il repart immédiatement
           this.stallResendCounter = (this.stallResendCounter + 1) % 2;
           if (this.stallResendCounter === 0) {
             this.send0x5APacket(Math.max(0, this.lastScheduledLocalFrame));
           }
-          if (now - this.stallHoldSinceMs < 1500) {
-            this.stats.stallMs += dt;
-            return;
+          this.stats.stallMs += dt;
+          const stalledMs = now - this.stallHoldSinceMs;
+          if (stalledMs >= this.NET_INTERRUPT_MS) {
+            this.setNetWaitOverlay(true, (this.NET_DISCONNECT_MS - stalledMs) / 1000);
           }
-          // Coupure > 1,5 s alors que le pair émet encore : on relâche pour ne pas figer, mais les frames jouées « à l'aveugle »
-          // ne seront plus corrigeables -> resynchronisation par savestate de l'hôte (sinon désync permanente).
-          this.stallHoldSinceMs = 0;
-          this.stallCooldownUntilMs = now + 600;
-          if (netplayPlayerIndex === 1) {
-            this.requestDesyncRecovery(this.contiguousConfirmedRemoteFrame + 1);
-          } else if (
-            netplayPlayerIndex === 0 &&
-            this.hostSetupCompleted &&
-            !this.pendingHostExportSlot &&
-            now - (this.lastHostStallResyncMs || 0) > 20000
-          ) {
-            this.lastHostStallResyncMs = now;
-            this.stats.desyncRequests += 1;
-            this.pendingHostExportSlot = 'resync';
+          if (stalledMs >= this.NET_DISCONNECT_MS && !this.peerTimeoutNotified) {
+            this.peerTimeoutNotified = true;
+            notifyParent('NETPLAY_PEER_TIMEOUT', { stalledMs: Math.round(stalledMs), silenceMs: Math.round(peerSilenceMs) });
           }
-        } else {
+          return;
+        }
+        if (this.stallHoldSinceMs) {
           this.stallHoldSinceMs = 0;
+          this.setNetWaitOverlay(false);
         }
 
-        // 5B. Ralentissement doux si en avance au-delà de la zone morte (+1.5 frame) : max 1 frame sautée tous les 4 à 10 ticks
-        if (peerActive && smoothedRift >= 1.5) {
-          this.paceHoldCounter += 1;
-          const skipPeriod = Math.max(4, Math.min(10, Math.round(12 - smoothedRift * 1.6)));
-          if (this.paceHoldCounter >= skipPeriod) {
-            this.paceHoldCounter = 0;
+        // 5B. Time-sync GGPO : enregistrer l'avantage de cette frame et, au plus une fois par intervalle, décider si on attend.
+        if (peerFresh) {
+          this.recordTimeSync(rawLocalAdv, rawRemoteAdv);
+          if (this.tsWaitDebt === 0 && this.currentFrame >= this.tsNextCheckFrame) {
+            const wait = this.recommendFrameWait();
+            if (wait > 0) {
+              this.tsWaitDebt = wait;
+              this.tsWaitTick = 0;
+              this.tsNextCheckFrame = this.currentFrame + this.TS_RECOMMENDATION_INTERVAL;
+            }
+          }
+        }
+        if (this.tsWaitDebt > 0) {
+          // Attente étalée : 1 frame retenue tous les 3 ticks (2 jouées, 1 répétée) au lieu d'un gel d'un bloc
+          this.tsWaitTick += 1;
+          if (this.tsWaitTick >= this.TS_HOLD_PERIOD) {
+            this.tsWaitTick = 0;
+            this.tsWaitDebt -= 1;
+            this.stats.timeSyncWaitFrames += 1;
             this.accumulatorMs = Math.min(this.accumulatorMs, this.FRAME_TIME_MS * 0.5);
             return;
           }
-        } else {
-          this.paceHoldCounter = 0;
         }
 
         // 5C. Mode Delay-Based Lockstep déterministe automatique pour les consoles 3D lourdes (PS1, N64, PSP, NDS)
@@ -2783,20 +2900,15 @@
           this.processSpectatorStreaming();
         }
 
-        // 6. Rattrapage convergent Fightcade 2 : si en retard (<= -1.5f), 1 frame bonus tous les 4 ticks (ou rapide si retard >= 8f)
-        if (this.catchUpCooldown > 0) this.catchUpCooldown -= 1;
-        const isSeverelyBehind = peerActive && smoothedRift <= -8;
-        // Rattrapage doux à partir de -2 frames (au lieu de -1,5) : chaque frame bonus coûte une émulation de plus dans le
-        // même tick, ce qui se voit sur mobile ; la zone morte élargie évite d'alterner ralenti/accéléré pour du bruit.
-        const needsSmoothCatchUp = peerActive && smoothedRift <= -2 && this.catchUpCooldown === 0;
-        const needsClockCatchUp = !isNative60Hz && this.accumulatorMs >= this.FRAME_TIME_MS * 1.85;
-        if (
-          this.currentFrame >= 4 &&
-          !this.isWasmAsyncifyBusy() &&
-          (isSeverelyBehind || needsSmoothCatchUp || needsClockCatchUp)
-        ) {
-          if (isSeverelyBehind) this.catchUpCooldown = 1;
-          else if (needsSmoothCatchUp) this.catchUpCooldown = 4;
+        // 6. Pas de rattrapage réseau en double frame (GGPO : le joueur en retard n'accélère jamais, c'est celui en avance
+        // qui attend — deux émulations dans le même tick se voyaient comme une saccade sur mobile). Seul le rattrapage
+        // d'HORLOGE reste, sur les écrans 90/120/144 Hz quand un tick a pris du retard, sans dépasser l'horizon de rollback.
+        const needsClockCatchUp =
+          !isNative60Hz &&
+          this.accumulatorMs >= this.FRAME_TIME_MS * 1.85 &&
+          this.currentFrame - this.contiguousConfirmedRemoteFrame < this.MAX_ROLLBACK &&
+          this.tsWaitDebt === 0;
+        if (this.currentFrame >= 4 && !this.isWasmAsyncifyBusy() && needsClockCatchUp) {
           this.accumulatorMs = Math.max(0, this.accumulatorMs - this.FRAME_TIME_MS);
           this.processIncomingPackets();
           if (!this.isWasmAsyncifyBusy()) {
@@ -2833,6 +2945,11 @@
           clearInterval(this.hostReadyTimer);
           this.hostReadyTimer = null;
         }
+        if (this.keepaliveTimer) {
+          clearInterval(this.keepaliveTimer);
+          this.keepaliveTimer = null;
+        }
+        this.setNetWaitOverlay(false);
         if (cswRamTelemetry.timer) {
           clearInterval(cswRamTelemetry.timer);
           cswRamTelemetry.timer = null;
@@ -2863,6 +2980,8 @@
         this.hostSetupCompleted = netplayPlayerIndex !== 0;
         this.lastFpsTimer = performance.now();
         this.lastTickMs = performance.now();
+        if (this.keepaliveTimer) clearInterval(this.keepaliveTimer);
+        this.keepaliveTimer = setInterval(() => this.keepaliveTick(), this.KEEPALIVE_MS);
 
         try {
           this.gm?.setKeyboardEnabled?.(false);
@@ -3544,6 +3663,12 @@
       if (msg.type === 'CONVERT_TO_SOLO') {
         try {
           const ggpo = window.__cswGgpoEngine;
+          // Enlever le bandeau « connexion instable » et rendre le son coupé pendant l'attente
+          try { ggpo?.setNetWaitOverlay?.(false); } catch {}
+          if (ggpo?.keepaliveTimer) {
+            clearInterval(ggpo.keepaliveTimer);
+            ggpo.keepaliveTimer = null;
+          }
           if (ggpo && typeof ggpo.uninstallHook === 'function') {
             ggpo.uninstallHook();
           } else if (ggpo) {

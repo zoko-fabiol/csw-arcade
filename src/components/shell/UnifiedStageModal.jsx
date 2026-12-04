@@ -546,6 +546,19 @@ export function UnifiedStageModal({
         p2pEngine?.sendFrame0Ack?.(Number(event.data.syncFrame || 0), Number(event.data.syncGen || 0));
       } else if (event.data.type === 'NETPLAY_FRAME0_GO') {
         p2pEngine?.sendFrame0Go?.(Number(event.data.syncFrame || 0), Number(event.data.syncGen || 0));
+      } else if (event.data.type === 'NETPLAY_PEER_TIMEOUT') {
+        // Jeu gelé depuis 15 s faute d'inputs de l'adversaire (bandeau « connexion instable » affiché) :
+        // même choix que lorsqu'il quitte — continuer seul ou revenir au salon.
+        if (!session?.isSpectator && session?.playerIndex !== -1) {
+          try {
+            iframeRef.current?.contentWindow?.postMessage({ type: 'PAUSE_EMU' }, window.location.origin);
+          } catch {}
+          setPauseMenuOpen(false);
+          setQuickMenuOpen(false);
+          setNetplayPanelOpen(false);
+          // Ne pas écraser une fenêtre déjà ouverte (départ annoncé par l'adversaire)
+          setOpponentLeftModal((cur) => cur || { name: session?.opponentName || 'Votre adversaire', reason: 'timeout' });
+        }
       } else if (event.data.type === 'NETPLAY_SYNC_COMPLETE') {
         p2pEngine?.resetPingAfterBoot?.();
         setNetplaySyncReady(true);
@@ -722,15 +735,10 @@ export function UnifiedStageModal({
       }
     };
     p2pEngine.onIceRecovered = (downtimeMs) => {
+      // Pas de resynchronisation forcée : le moteur s'arrête à l'horizon de rollback pendant une coupure (jamais de jeu
+      // « à l'aveugle »), les inputs manquants reviennent par la redondance acquittée, et une vraie divergence reste
+      // détectée par les sommes de contrôle RAM (0xCB) qui déclenchent alors la resync.
       showRamToast('record', `🔄 Liaison WebRTC rétablie (${Math.round(downtimeMs / 100) / 10}s)`);
-      if (session?.isNetplay && session?.isHost) {
-        try {
-          iframeRef.current?.contentWindow?.postMessage(
-            { type: 'EXPORT_NETPLAY_SYNC', slot: 'resync', force: true },
-            window.location.origin
-          );
-        } catch {}
-      }
     };
     p2pEngine.onNetplayEvent = (ev) => {
       if (!ev || !ev.event) return;
@@ -1731,7 +1739,9 @@ export function UnifiedStageModal({
                 <h3 className="text-lg font-black text-white">
                   {isSpectator
                     ? `Le match (${opponentLeftModal.name}) est terminé`
-                    : `${opponentLeftModal.name} a quitté la partie`}
+                    : opponentLeftModal.reason === 'timeout'
+                      ? `Connexion perdue avec ${opponentLeftModal.name}`
+                      : `${opponentLeftModal.name} a quitté la partie`}
                 </h3>
                 <p className="text-xs text-neutral-300 leading-relaxed">
                   {isSpectator
@@ -1844,7 +1854,9 @@ export function UnifiedStageModal({
                   Diag : reçus <strong className="text-cyan-300">{p2pStats.diag.pktRecv}</strong> pkt
                   {' '}(perdus {p2pStats.diag.pktLost}) · frame adv. <strong className="text-cyan-300">{p2pStats.diag.remoteFrame}</strong>
                   /{p2pStats.diag.remoteAdv} vs local {p2pStats.currentFrame ?? '?'} · délai moteur {p2pStats.diag.engineDelay}f
-                  {' '}· mispred {p2pStats.diag.mispred} · ack {p2pStats.diag.ack} · RTT dc {String(p2pStats.diag.rtt?.dc)}
+                  {' '}· mispred {p2pStats.diag.mispred} · ack {p2pStats.diag.ack}
+                  {' '}· attente sync {p2pStats.diag.tsWait}f / horizon {p2pStats.diag.stallMs}ms · coupures {p2pStats.diag.netCuts}
+                  {' '}· RTT dc {String(p2pStats.diag.rtt?.dc)}
                   {' '}/ salle {String(p2pStats.diag.rtt?.match)} / vps-ws {String(p2pStats.diag.rtt?.['vps-ws'])}
                   {p2pStats.transportMode === 'cloudflare' && (
                     <>
