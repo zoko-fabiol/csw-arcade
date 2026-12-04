@@ -6,6 +6,7 @@
  */
 
 import { fetchDynamicTurnServers } from './rollbackP2P';
+import { pickProbeTurnServers } from './netplayTransportMode';
 
 const PROBE_STUN_SERVERS = [
   { urls: 'stun:stun.cloudflare.com:3478' },
@@ -15,20 +16,10 @@ const PROBE_STUN_SERVERS = [
 
 // Repli 4G / CGNAT : les opérateurs mobiles (NAT symétrique) bloquent la perforation STUN directe,
 // la sonde ne mesurait alors AUCUN ping et le match partait avec 2 frames de délai par défaut.
-// On ajoute donc les serveurs Cloudflare Anycast TURN (jamais le coturn VPS, trop lointain) :
-// le direct garde la priorité (candidats relay retenus 1.3s), et sinon on mesure le vrai ping du chemin TURN
-// que le match utilisera réellement.
-const VPS_TURN_IP = '2.24.63.111';
+// On ajoute donc le relais TURN que le match utilisera réellement (coturn du VPS en mode réseau « VPS »,
+// Cloudflare Anycast TURN en mode « cloudflare ») : le direct garde la priorité (candidats relay retenus 1.3s),
+// et sinon on mesure le vrai ping de ce chemin TURN (sélection : pickProbeTurnServers).
 const TURN_FETCH_TIMEOUT_MS = 1500;
-
-export function pickProbeTurnServers(list) {
-  if (!Array.isArray(list)) return [];
-  return list.filter((e) => {
-    if (!e?.username || !e?.credential) return false;
-    const urls = Array.isArray(e.urls) ? e.urls : [e.urls];
-    return urls.some((u) => String(u).startsWith('turn')) && !urls.some((u) => String(u).includes(VPS_TURN_IP));
-  });
-}
 
 async function getProbeIceServers() {
   try {

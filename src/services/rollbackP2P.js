@@ -9,6 +9,7 @@ import {
   getRelayDelayForCandidate,
 } from './netplayPathArbiter';
 import { NetplayTelemetry } from './netplayTelemetry';
+import { getNetplayTransportMode, keepVpsIceServersOnly } from './netplayTransportMode';
 
 function buildIceServers() {
   const servers = [
@@ -45,7 +46,11 @@ function buildIceServers() {
 
 const ICE_SERVERS = buildIceServers();
 
-const TURN_STORAGE_KEY = 'csw_cf_turn_cache_v2';
+const TRANSPORT_MODE = getNetplayTransportMode();
+const VPS_ONLY = TRANSPORT_MODE === 'vps';
+
+// Cache séparé par mode : un cache du mode Cloudflare ne doit jamais remettre des relais Cloudflare en mode VPS
+const TURN_STORAGE_KEY = VPS_ONLY ? 'csw_vps_turn_cache_v1' : 'csw_cf_turn_cache_v2';
 let cachedDynamicTurnServers = null;
 let dynamicTurnFetchPromise = null;
 
@@ -53,7 +58,7 @@ try {
   if (typeof localStorage !== 'undefined') {
     const saved = JSON.parse(localStorage.getItem(TURN_STORAGE_KEY) || 'null');
     if (saved && Array.isArray(saved.iceServers) && saved.iceServers.length > 0 && saved.expiresAt > Date.now()) {
-      cachedDynamicTurnServers = compactIceServers(saved.iceServers);
+      cachedDynamicTurnServers = compactIceServers(VPS_ONLY ? keepVpsIceServersOnly(saved.iceServers) : saved.iceServers);
     }
   }
 } catch {}
@@ -91,19 +96,26 @@ export async function fetchDynamicTurnServers() {
   if (cachedDynamicTurnServers) return cachedDynamicTurnServers;
   if (typeof fetch !== 'function') return [];
   if (!dynamicTurnFetchPromise) {
-    let primaryUrl = DEFAULT_CF_TURN_URL;
+    // Mode VPS : identifiants du coturn demandés au VPS lui-même (Worker Cloudflare seulement en secours, filtré)
+    let primaryUrl = VPS_ONLY ? '/api/turn-credentials?mode=vps' : DEFAULT_CF_TURN_URL;
+    let secondaryUrl = VPS_ONLY ? DEFAULT_CF_TURN_URL : '/api/turn-credentials';
     try {
       const override = import.meta?.env?.VITE_TURN_API_URL;
-      if (override) primaryUrl = override;
+      if (override && !VPS_ONLY) primaryUrl = override;
     } catch {}
     const fetchTurnJson = async (url) => {
       const r = await fetch(url);
       return r.ok ? r.json() : null;
     };
+    const hasTurn = (data) =>
+      data?.ok && Array.isArray(data.iceServers) && data.iceServers.some((e) => e?.username && e?.credential);
     dynamicTurnFetchPromise = fetchTurnJson(primaryUrl)
       .catch(() => null)
-      .then((data) => (data?.ok && Array.isArray(data.iceServers) ? data : fetchTurnJson('/api/turn-credentials')))
+      .then((data) => (hasTurn(data) ? data : fetchTurnJson(secondaryUrl).catch(() => null)))
       .then((data) => {
+        if (data?.ok && Array.isArray(data.iceServers) && VPS_ONLY) {
+          data = { ...data, iceServers: keepVpsIceServersOnly(data.iceServers) };
+        }
         if (data?.ok && Array.isArray(data.iceServers) && data.iceServers.length > 0) {
           cachedDynamicTurnServers = compactIceServers(data.iceServers);
           try {
@@ -170,8 +182,9 @@ export class RollbackP2PEngine {
     this.onStats = onStats;
 
     this.routingConfig = classifyIceRouting({ countryCodeA, countryCodeB, regionA, regionB });
-    this.pathArbiter = new PathArbiter();
-    this.telemetry = new NetplayTelemetry({ countryCodeA, countryCodeB, isHost });
+    this.transportMode = TRANSPORT_MODE;
+    this.pathArbiter = new PathArbiter({ priorityMode: VPS_ONLY });
+    this.telemetry = new NetplayTelemetry({ countryCodeA, countryCodeB, isHost, transportMode: TRANSPORT_MODE });
     this.onMatchEdgeSendBinary = null;
     this.isMatchEdgeOpenFn = null;
     this.getMatchEdgeBufferedFn = null;
@@ -240,6 +253,7 @@ export class RollbackP2PEngine {
       jitterMs: 0,
       regionTier: 'Auto',
       routingMode: this.routingConfig.routingMode,
+      transportMode: TRANSPORT_MODE,
       activePath: 'dc',
       networkType: typeof navigator !== 'undefined' ? (navigator.connection?.effectiveType || 'wifi') : 'wifi',
       rollbackFrames: 0,
@@ -346,7 +360,7 @@ export class RollbackP2PEngine {
       open: this.udpChannel?.readyState === 'open',
       buffered: this.udpChannel?.bufferedAmount || 0,
     });
-    this.pathArbiter.setPathStatus('cf-match', {
+    this.pathArbiter.setPathStatus('match', {
       open: Boolean(this.isMatchEdgeOpenFn?.()),
       buffered: Number(this.getMatchEdgeBufferedFn?.() || 0),
     });
@@ -491,7 +505,8 @@ export class RollbackP2PEngine {
       fetchDynamicTurnServers(),
       new Promise((r) => setTimeout(() => r([]), 2500)),
     ]);
-    const merged = [...ICE_SERVERS, ...(Array.isArray(dynTurn) ? dynTurn : [])];
+    let merged = [...ICE_SERVERS, ...(Array.isArray(dynTurn) ? dynTurn : [])];
+    if (VPS_ONLY) merged = keepVpsIceServersOnly(merged);
     const stunOnly = merged.filter((e) => !(e?.username && e?.credential));
     const turnOnly = merged.filter((e) => Boolean(e?.username && e?.credential));
     // En phase TURN, placer Cloudflare Anycast (94ms mesurés) avant Coturn VPS (202ms)
@@ -1084,7 +1099,7 @@ export class RollbackP2PEngine {
       this.udpChannel.send(pBuf);
       return true;
     }
-    if (targetPath === 'cf-match' && this.onMatchEdgeSendBinary) {
+    if (targetPath === 'match' && this.onMatchEdgeSendBinary) {
       return Boolean(this.onMatchEdgeSendBinary(pBuf));
     }
     return false;
@@ -1093,7 +1108,7 @@ export class RollbackP2PEngine {
   onMatchEdgeReady() {
     if (this.destroyed) return;
     this._syncPathStatuses();
-    try { this._sendBinaryPing('cf-match'); } catch {}
+    try { this._sendBinaryPing('match'); } catch {}
     if (this.onRelayButtonFallback) {
       try { this.onRelayButtonFallback({ syncType: 'PING', t: performance.now(), preferredTransport: 'vps' }); } catch {}
     }
@@ -1105,9 +1120,9 @@ export class RollbackP2PEngine {
   handleMatchEdgeBinary(buffer) {
     if (!buffer || this.destroyed) return;
     if (buffer instanceof ArrayBuffer) {
-      this.handleBinaryPacket(buffer, 'cf-match');
+      this.handleBinaryPacket(buffer, 'match');
     } else if (ArrayBuffer.isView(buffer)) {
-      this.handleBinaryPacket(buffer.buffer.slice(buffer.byteOffset, buffer.byteOffset + buffer.byteLength), 'cf-match');
+      this.handleBinaryPacket(buffer.buffer.slice(buffer.byteOffset, buffer.byteOffset + buffer.byteLength), 'match');
     }
   }
 
@@ -1145,7 +1160,7 @@ export class RollbackP2PEngine {
     let delivered = false;
     if (chosen === 'dc' && this.udpChannel?.readyState === 'open') {
       try { this.udpChannel.send(rawBuf); delivered = true; } catch {}
-    } else if (chosen === 'cf-match' && this.onMatchEdgeSendBinary?.(rawBuf)) {
+    } else if (chosen === 'match' && this.onMatchEdgeSendBinary?.(rawBuf)) {
       delivered = true;
     } else if (chosen === 'vps-ws') {
       delivered = this._sendOverVpsRelay(rawBuf);
@@ -1282,7 +1297,7 @@ export class RollbackP2PEngine {
       const wsRtt = performance.now() - data.t;
       this.pathArbiter.recordRx('vps-ws');
       if (this.udpChannel?.readyState !== 'open') {
-        this.stats.p2pState = this.isMatchEdgeOpenFn?.() ? 'cf-edge-bin' : 'edge-relay';
+        this.stats.p2pState = this.isMatchEdgeOpenFn?.() ? 'match-bin' : 'edge-relay';
       }
       this._recordRttSample(wsRtt, 'vps-ws');
       return;
@@ -1381,8 +1396,8 @@ export class RollbackP2PEngine {
       const activeNow = this.pathArbiter.activePath;
       if (activeNow === 'dc' && this.udpChannel?.readyState === 'open') {
         try { this._sendBinaryPing('dc'); } catch {}
-      } else if (activeNow === 'cf-match') {
-        try { this._sendBinaryPing('cf-match'); } catch {}
+      } else if (activeNow === 'match') {
+        try { this._sendBinaryPing('match'); } catch {}
       } else if (activeNow === 'vps-ws' && this.onRelayButtonFallback) {
         try { this.onRelayButtonFallback({ syncType: 'PING', t: performance.now(), preferredTransport: 'vps' }); } catch {}
       }
@@ -1411,8 +1426,8 @@ export class RollbackP2PEngine {
       // Sonde légère des chemins auxiliaires toutes les 2s uniquement si pas en P2P Direct (arbitrage CF Edge vs VPS)
       const needAuxProbe = !this.icePathState || this.icePathState !== 'p2p-direct' || this.udpChannel?.readyState !== 'open';
       if (needAuxProbe && (tick % 2 === 1 || this.udpChannel?.readyState !== 'open')) {
-        if (activeNow !== 'cf-match') {
-          try { this._sendBinaryPing('cf-match'); } catch {}
+        if (activeNow !== 'match') {
+          try { this._sendBinaryPing('match'); } catch {}
         }
         if (activeNow !== 'vps-ws' && this.onRelayButtonFallback) {
           try { this.onRelayButtonFallback({ syncType: 'PING', t: performance.now(), preferredTransport: 'vps' }); } catch {}
@@ -1550,7 +1565,7 @@ export class RollbackP2PEngine {
                 setTimeout(finish, 180);
               });
             }
-          } else if (tag === 'cf-match' && Number(this.getMatchEdgeBufferedFn?.() || 0) > 65536) {
+          } else if (tag === 'match' && Number(this.getMatchEdgeBufferedFn?.() || 0) > 65536) {
             await new Promise((r) => setTimeout(r, 40));
           }
           const slice = rawBytes.subarray(i * BIN_CHUNK, Math.min(rawBytes.byteLength, (i + 1) * BIN_CHUNK));
@@ -1582,9 +1597,9 @@ export class RollbackP2PEngine {
     const dispatchWsChunks = async () => {
       if (!this.onRelayButtonFallback || this.destroyed) return;
       if (this._activeFrame0Transport === 'rtc' && this.reliableChannel?.readyState === 'open' && !this.frame0FallbackTimer) return;
-      // Préférer le canal binaire Cloudflare /ws/match/:matchId (-33 % bande passante 4G vs JSON Base64) si disponible
+      // Préférer la salle de match binaire /ws/match/:matchId (-33 % bande passante 4G vs JSON Base64) si disponible
       if (this.isMatchEdgeOpenFn?.() && this.onMatchEdgeSendBinary) {
-        await sendBinaryChunksOn(this.onMatchEdgeSendBinary, { throttleMs: 8, tag: 'cf-match' });
+        await sendBinaryChunksOn(this.onMatchEdgeSendBinary, { throttleMs: 8, tag: 'match' });
         return;
       }
       const WS_CHUNK = 16384; // 16 Ko cadencés pour laisser passer les touches & pings sans latence
@@ -1671,7 +1686,7 @@ export class RollbackP2PEngine {
       const pView = new DataView(pongBuf);
       pView.setUint8(0, PACKET_PONG_BIN);
       pView.setFloat64(1, ts, false);
-      if (src === 'cf-match' && this.onMatchEdgeSendBinary) {
+      if (src === 'match' && this.onMatchEdgeSendBinary) {
         try { this.onMatchEdgeSendBinary(pongBuf); } catch {}
       } else if (this.udpChannel?.readyState === 'open') {
         try { this.udpChannel.send(pongBuf); } catch {}
@@ -1680,8 +1695,8 @@ export class RollbackP2PEngine {
     }
     if (buffer.byteLength === 9 && magic === PACKET_PONG_BIN) {
       const ts = view.getFloat64(1, false);
-      if (this.udpChannel?.readyState !== 'open' && src === 'cf-match') {
-        this.stats.p2pState = 'cf-edge-bin';
+      if (this.udpChannel?.readyState !== 'open' && src === 'match') {
+        this.stats.p2pState = 'match-bin';
       } else if (this.stats.p2pState !== 'turn-udp' && this.stats.p2pState !== 'turn-vps' && this.stats.p2pState !== 'p2p-direct') {
         this.stats.p2pState = this.icePathState || 'connected';
       }

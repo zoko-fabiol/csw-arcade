@@ -24,6 +24,7 @@ import {
 import { db } from '../config/firebase';
 import { getCurrentUserProfile, getPlayerFriendCode, getPlayerFriendTag, subscribeAuthProfile, updateUserProfile } from './authService';
 import { P2pLobbyProbe, trimmedLowRtt } from './p2pLobbyProbe';
+import { isVpsOnlyTransport } from './netplayTransportMode';
 import { isJ2meGame, supportsOnlineMultiplayer } from '../utils/gameCapabilities';
 
 const MAX_ACTIVE_CHANNELS = 3;
@@ -286,7 +287,7 @@ class FirebaseFightcadeService {
           this.wsKeepaliveTimer = null;
         }
         // Si Cloudflare Edge n'a pas pu ouvrir, basculer automatiquement sur le VPS au prochain essai (et vice versa)
-        if (!openedThisAttempt && !envWs && !isLocal) {
+        if (!openedThisAttempt && !envWs && !isLocal && !isVpsOnlyTransport()) {
           this._useVpsWsFallback = this._useVpsWsFallback === false;
         }
         const delay = this.wsReconnectDelay || 600;
@@ -628,7 +629,12 @@ class FirebaseFightcadeService {
     const connectMatchWs = () => {
       if (this.matchSocketId !== challengeId) return;
       try {
-        const url = `wss://csw-arcade-signaling.clausephwandji044.workers.dev/ws/match/${encodeURIComponent(challengeId)}?uid=${encodeURIComponent(this.identity?.uid || '')}${pcc ? `&pcc=${pcc}` : ''}${pcolo ? `&pcolo=${pcolo}` : ''}`;
+        const room = `/ws/match/${encodeURIComponent(challengeId)}?uid=${encodeURIComponent(this.identity?.uid || '')}`;
+        // Mode réseau « VPS » (défaut) : salle de match sur le VPS, le même serveur pour les deux joueurs.
+        // Mode « cloudflare » : Durable Object placé entre les joueurs (pays / centre de données d'entrée).
+        const url = isVpsOnlyTransport()
+          ? `${window.location.protocol === 'https:' ? 'wss:' : 'ws:'}//${window.location.host}${room}`
+          : `wss://csw-arcade-signaling.clausephwandji044.workers.dev${room}${pcc ? `&pcc=${pcc}` : ''}${pcolo ? `&pcolo=${pcolo}` : ''}`;
         const sock = new WebSocket(url);
         sock.binaryType = 'arraybuffer';
         this.matchSocket = sock;
@@ -660,9 +666,12 @@ class FirebaseFightcadeService {
             }
           } catch {}
         };
-        sock.onclose = () => {
-          if (this.matchSocket === sock) this.matchSocket = null;
-          if (this.matchSocketId === challengeId) {
+        sock.onclose = (ev) => {
+          // Ne reconnecter que la socket courante (une ancienne socket qui se ferme ne doit pas en ouvrir une 2e),
+          // et jamais si le serveur l'a remplacée par une connexion plus récente du même joueur (code 4000).
+          const wasCurrent = this.matchSocket === sock;
+          if (wasCurrent) this.matchSocket = null;
+          if (wasCurrent && this.matchSocketId === challengeId && ev?.code !== 4000) {
             setTimeout(connectMatchWs, 1200);
           }
         };
@@ -718,6 +727,8 @@ class FirebaseFightcadeService {
   // 2e WebSocket relais : l'autre réseau (Cloudflare Edge si le primaire est le VPS, et inversement)
   _ensureSecondaryRelay(primaryUrl) {
     if (typeof window === 'undefined' || this.ws2 || this._ws2Closed) return;
+    // Mode réseau « VPS » : aucune 2e connexion Cloudflare (le VPS est la seule route du jeu)
+    if (isVpsOnlyTransport()) return;
     const isLocal = window.location.hostname === 'localhost' || window.location.hostname === '127.0.0.1';
     if (isLocal) return;
     const cfEdgeUrl = 'wss://csw-arcade-signaling.clausephwandji044.workers.dev/ws/netplay';

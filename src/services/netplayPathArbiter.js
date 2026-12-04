@@ -1,13 +1,16 @@
 /**
  * Routeur adaptatif par distance (même pays vs intercontinental) et arbitre de chemin anti-flood 4G/5G/Wi-Fi.
  * - SAME_COUNTRY : WebRTC P2P Direct UDP prioritaire (candidats relay retenus 1.4s / 2.6s), 0 doublon WS quand P2P direct actif.
- * - CROSS_COUNTRY : Cloudflare Global Anycast (TURN + /ws/match/:matchId binaire) et assistance VPS immédiats (hold 0ms).
+ * - CROSS_COUNTRY : relais TURN immédiats (hold 0ms).
  * - PathArbiter : élit un seul chemin actif pour le 60 Hz (supprime le triple flood 180 pkt/s sur 4G) avec bascule < 250 ms.
+ *
+ * Chemins : 'dc' (DataChannel WebRTC, direct ou via relais TURN), 'match' (salle de match binaire /ws/match/:id,
+ * sur le VPS en mode réseau « VPS », sur Cloudflare en mode « cloudflare »), 'vps-ws' (relais JSON du WebSocket VPS).
  */
 
 export const VPS_TURN_IP = '2.24.63.111';
 
-const PATH_ORDER = ['dc', 'cf-match', 'vps-ws'];
+const PATH_ORDER = ['dc', 'match', 'vps-ws'];
 
 function normalizeCc(raw) {
   const clean = String(raw || '').trim().toUpperCase();
@@ -76,7 +79,11 @@ export class PathArbiter {
     pingSilenceFailoverMs = 1600,
     minDwellMs = 3000,
     maxBufferedBytes = 16384,
+    // Mode « priorité » (réseau VPS) : ordre fixe dc > match > vps-ws, sans course au RTT. On ne quitte une voie que
+    // sur une vraie coupure (silence ou fermeture), et on ne revient sur une voie prioritaire qu'après minDwellMs.
+    priorityMode = false,
   } = {}) {
+    this.priorityMode = Boolean(priorityMode);
     this.hysteresisMs = hysteresisMs;
     this.staleMs = staleMs;
     this.rxSilenceFailoverMs = rxSilenceFailoverMs;
@@ -90,7 +97,7 @@ export class PathArbiter {
     this.lastActiveTxAt = 0;
     this.lastSwitchAt = 0;
     const mk = () => ({ open: false, rttMs: null, lastRttAt: 0, lastRxAt: 0, buffered: 0, silentUntil: 0, streamingUntil: 0 });
-    this.paths = { dc: mk(), 'cf-match': mk(), 'vps-ws': mk() };
+    this.paths = { dc: mk(), match: mk(), 'vps-ws': mk() };
   }
 
   setPathStatus(name, { open, buffered = 0 } = {}) {
@@ -163,6 +170,30 @@ export class PathArbiter {
     const nonSilent = candidates.filter((n) => now >= (this.paths[n]?.silentUntil || 0));
     const pool = nonSilent.length > 0 ? nonSilent : candidates;
     const curUsable = pool.includes(this.activePath) && !curSilent;
+
+    if (this.priorityMode) {
+      // pool est dans l'ordre de priorité. Une voie « vivante » a reçu quelque chose récemment (inputs ou PONG des sondes).
+      const alive = (n) => {
+        const p = this.paths[n];
+        return p.lastRxAt > 0 && now - p.lastRxAt < this.pingSilenceFailoverMs;
+      };
+      let next;
+      if (curUsable) {
+        next = this.activePath;
+        // Retour vers une voie prioritaire : seulement si elle répond, et après un temps minimal sur la voie actuelle
+        const dwellOk = this.lastSwitchAt === 0 || now - this.lastSwitchAt >= this.minDwellMs;
+        if (dwellOk) next = pool.find((n) => n === this.activePath || alive(n)) || this.activePath;
+      } else {
+        // Vraie coupure : la première voie qui répond, sinon la première ouverte
+        next = pool.find(alive) || pool[0];
+      }
+      if (next !== this.activePath) {
+        this.lastActiveTxAt = 0;
+        this.lastSwitchAt = now;
+      }
+      this.activePath = next;
+      return next;
+    }
 
     let best = curUsable ? this.activePath : pool[0];
     let bestRtt = this.paths[best]?.lastRttAt && now - this.paths[best].lastRttAt < this.staleMs ? this.paths[best].rttMs : null;

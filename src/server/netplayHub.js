@@ -872,6 +872,33 @@ export function setupNetplayHub(server) {
     const cfToken = process.env.CLOUDFLARE_TURN_API_TOKEN || '';
     const iceServers = [];
 
+    // Mode réseau « VPS » : uniquement STUN + le coturn de ce VPS (aucun relais Cloudflare). Adresse IP plutôt que
+    // le nom de domaine : pas de résolution DNS au moment d'ICE, et le client reconnaît le relais du VPS à son IP.
+    let reqMode = '';
+    try {
+      reqMode = new URL(req.originalUrl || req.url, 'http://localhost:3003').searchParams.get('mode') || '';
+    } catch {}
+    if (reqMode === 'vps') {
+      const turnIp = process.env.TURN_PUBLIC_IP || '2.24.63.111';
+      const vpsServers = [{ urls: `stun:${turnIp}:3478` }, { urls: 'stun:stun.l.google.com:19302' }];
+      if (secret) {
+        try {
+          const ttl = 86400;
+          const username = `${Math.floor(Date.now() / 1000) + ttl}:cswplayer`;
+          const credential = crypto.createHmac('sha1', secret).update(username).digest('base64');
+          vpsServers.push({
+            urls: [`turn:${turnIp}:3478?transport=udp`, `turn:${turnIp}:3478?transport=tcp`],
+            username,
+            credential,
+          });
+        } catch {
+          /* STUN seul */
+        }
+      }
+      res.statusCode = 200;
+      return res.end(JSON.stringify({ ok: true, ttl: 86400, mode: secret ? 'vps-coturn' : 'stun-only', iceServers: vpsServers }));
+    }
+
     // 1. Relais TURN Anycast mondial (Cloudflare Calls, 330+ PoPs dont Afrique ~55-70ms depuis Douala)
     let hasGlobalAnycastTurn = false;
     if (cfKeyId && cfToken) {
@@ -2218,6 +2245,86 @@ export function setupNetplayHub(server) {
     return { unreadByPeer, totalUnread };
   };
 
+  // Salle de match binaire /ws/match/:matchId (mode réseau « VPS ») : relaie les paquets bruts du jeu entre les
+  // joueurs du match, sans JSON ni Base64 (même protocole que la salle Cloudflare : binaire -> les autres,
+  // JSON PING -> PONG, IDENTIFY -> uid, autre JSON -> les autres avec fromUid).
+  const MATCH_ROOM_MAX_SOCKETS = 4;
+  const matchWss = new WebSocketServer({ noServer: true, maxPayload: 1024 * 1024, perMessageDeflate: false });
+  const matchRooms = new Map(); // matchId -> Set<ws>
+
+  matchWss.on('connection', (ws, request) => {
+    let matchId = '';
+    let uid = '';
+    try {
+      const url = new URL(request.url, 'http://localhost:3003');
+      matchId = decodeURIComponent(url.pathname.slice('/ws/match/'.length)).replace(/[^a-zA-Z0-9_-]/g, '').slice(0, 64);
+      uid = String(url.searchParams.get('uid') || '').slice(0, 64);
+    } catch {}
+    if (!matchId) {
+      try { ws.close(1008, 'matchId'); } catch {}
+      return;
+    }
+    let room = matchRooms.get(matchId);
+    if (!room) {
+      room = new Set();
+      matchRooms.set(matchId, room);
+    }
+    // Reconnexion du même joueur : on ferme son ancienne socket (sinon ses paquets seraient renvoyés à lui-même)
+    if (uid) {
+      for (const other of room) {
+        if (other._matchUid === uid) {
+          room.delete(other);
+          try { other.close(4000, 'replaced'); } catch {}
+        }
+      }
+    }
+    if (room.size >= MATCH_ROOM_MAX_SOCKETS) {
+      try { ws.close(1013, 'room full'); } catch {}
+      return;
+    }
+    ws._matchUid = uid;
+    room.add(ws);
+
+    ws.on('message', (raw, isBinary) => {
+      if (isBinary) {
+        for (const peer of room) {
+          if (peer !== ws && peer.readyState === WebSocket.OPEN) {
+            try { peer.send(raw, { binary: true }); } catch {}
+          }
+        }
+        return;
+      }
+      let msg;
+      try {
+        msg = JSON.parse(raw.toString());
+      } catch {
+        return;
+      }
+      if (!msg || typeof msg !== 'object') return;
+      if (msg.type === 'PING') {
+        try { ws.send(JSON.stringify({ type: 'PONG', clientTime: msg.clientTime || 0, serverTime: Date.now() })); } catch {}
+        return;
+      }
+      if (msg.type === 'IDENTIFY' && msg.uid) {
+        ws._matchUid = String(msg.uid).slice(0, 64);
+        return;
+      }
+      const out = JSON.stringify({ ...msg, fromUid: ws._matchUid || msg.fromUid || null });
+      for (const peer of room) {
+        if (peer !== ws && peer.readyState === WebSocket.OPEN) {
+          try { peer.send(out); } catch {}
+        }
+      }
+    });
+
+    const leave = () => {
+      room.delete(ws);
+      if (room.size === 0 && matchRooms.get(matchId) === room) matchRooms.delete(matchId);
+    };
+    ws.on('close', leave);
+    ws.on('error', leave);
+  });
+
   // WebSocket Vocal & Groupe Salon CSW Arcade (6 joueurs max + Relais Audio VPS + Push DM temps réel)
   const MAX_PARTY_SIZE = 6;
   const voiceWss = new WebSocketServer({ noServer: true, maxPayload: 256 * 1024 });
@@ -2867,6 +2974,10 @@ export function setupNetplayHub(server) {
         } else if (url.pathname === '/ws/voice') {
           voiceWss.handleUpgrade(request, socket, head, (ws) => {
             voiceWss.emit('connection', ws, request);
+          });
+        } else if (url.pathname.startsWith('/ws/match/')) {
+          matchWss.handleUpgrade(request, socket, head, (ws) => {
+            matchWss.emit('connection', ws, request);
           });
         }
       } catch(e) {

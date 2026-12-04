@@ -13,6 +13,7 @@ import {
   subscribeGameLeaderboard,
 } from '../../services/scoreRankingService';
 import { firebaseFightcadeService, GLOBAL_CHANNEL_ID } from '../../services/firebaseFightcadeService';
+import { describeNetplayRoute } from '../../services/netplayTransportMode';
 import { deleteGameSlot, listGameSlots, loadGameSlot, saveGameSlot } from '../../services/gameSaveService';
 import { countryCodeToFlag } from '../../data/countries';
 import { MobilePlatformController } from './MobilePlatformController';
@@ -1381,19 +1382,10 @@ export function UnifiedStageModal({
                 {p2pStats && (
                   <span className={`font-mono text-[10px] font-black ${netplayPanelOpen ? 'text-black' : pingColor}`}>
                     {ping}ms
-                    {p2pStats.p2pState === 'p2p-direct'
-                      ? ' P2P'
-                      : p2pStats.activePath === 'cf-match' || p2pStats.p2pState === 'cf-edge-bin'
-                        ? ' CF-EDGE'
-                        : p2pStats.p2pState === 'turn-vps'
-                          ? ' TURN-VPS'
-                          : p2pStats.p2pState === 'turn-udp'
-                            ? ' TURN-CF'
-                            : p2pStats.p2pState === 'turn-tcp'
-                              ? ' TURN-TCP'
-                              : p2pStats.p2pState === 'edge-relay' || p2pStats.p2pState === 'relay-vps'
-                                ? ' EDGE'
-                                : ''}
+                    {(() => {
+                      const label = describeNetplayRoute(p2pStats).short;
+                      return label ? ` ${label}` : '';
+                    })()}
                   </span>
                 )}
                 {spectatorsCount > 0 && (
@@ -1807,21 +1799,7 @@ export function UnifiedStageModal({
             {/* Télémétrie GGPO temps réel */}
             <div className="p-3 rounded-xl bg-neutral-900 border border-cyan-500/30 space-y-2">
               <div className="flex items-center justify-between text-[11px] font-mono">
-                <span className="text-neutral-300 font-bold">
-                  {p2pStats?.p2pState === 'p2p-direct'
-                    ? '⚡ P2P Direct UDP'
-                    : p2pStats?.p2pState === 'turn-vps'
-                      ? `🌐 Relais VPS unique (${p2pStats.icePairLabel || ''} · ICE ${p2pStats.iceRttMs || '?'}ms)`
-                      : p2pStats?.p2pState === 'cf-edge-bin'
-                        ? '☁️ Cloudflare Match Edge (Binaire)'
-                        : p2pStats?.p2pState === 'turn-udp'
-                          ? '☁️ TURN Cloudflare Anycast UDP'
-                          : p2pStats?.p2pState === 'turn-tcp'
-                            ? '🛡️ TURN TCP/TLS Pare-feu'
-                      : p2pStats?.p2pState === 'edge-relay' || p2pStats?.p2pState === 'relay-vps'
-                        ? '🛡️ Edge Relay'
-                        : '⏳ Négociation ICE…'}
-                </span>
+                <span className="text-neutral-300 font-bold">{describeNetplayRoute(p2pStats || {}).long}</span>
                 <span className="px-2 py-0.5 rounded bg-emerald-950 border border-emerald-500/50 text-emerald-300 font-black">
                   SYNC {p2pStats?.syncStatus || '100%'}
                 </span>
@@ -1851,7 +1829,10 @@ export function UnifiedStageModal({
                 <span>Lag JS : <strong className={(p2pStats?.loopLagMs || 0) > 80 ? 'text-red-400' : 'text-emerald-300'}>{p2pStats?.loopLagMs ?? 0}ms</strong></span>
               </div>
               <div className="flex items-center justify-between text-[10px] font-mono text-neutral-400 px-0.5">
-                <span>Mode : <strong className="text-cyan-300">{p2pStats?.routingMode === 'same_country' ? 'Même pays (WebRTC)' : 'Mondial (CF+VPS)'}</strong></span>
+                <span>
+                  Réseau : <strong className="text-cyan-300">{p2pStats?.transportMode === 'cloudflare' ? 'Cloudflare + VPS' : 'VPS uniquement'}</strong>
+                  {' '}({p2pStats?.routingMode === 'same_country' ? 'même pays' : 'international'})
+                </span>
                 <span>Voie active : <strong className="text-emerald-300">{p2pStats?.activePath || 'dc'}</strong></span>
               </div>
               <div className="flex items-center justify-between text-[10px] font-mono text-neutral-400 px-0.5">
@@ -1864,9 +1845,13 @@ export function UnifiedStageModal({
                   {' '}(perdus {p2pStats.diag.pktLost}) · frame adv. <strong className="text-cyan-300">{p2pStats.diag.remoteFrame}</strong>
                   /{p2pStats.diag.remoteAdv} vs local {p2pStats.currentFrame ?? '?'} · délai moteur {p2pStats.diag.engineDelay}f
                   {' '}· mispred {p2pStats.diag.mispred} · ack {p2pStats.diag.ack} · RTT dc {String(p2pStats.diag.rtt?.dc)}
-                  {' '}/ cf {String(p2pStats.diag.rtt?.['cf-match'])} / vps {String(p2pStats.diag.rtt?.['vps-ws'])}
-                  {' '}· Cloudflare {firebaseFightcadeService.detectedEdgeColo || '?'} ↔{' '}
-                  {firebaseFightcadeService.getPeerEdgeColo?.(session?.opponentUid) || '?'}
+                  {' '}/ salle {String(p2pStats.diag.rtt?.match)} / vps-ws {String(p2pStats.diag.rtt?.['vps-ws'])}
+                  {p2pStats.transportMode === 'cloudflare' && (
+                    <>
+                      {' '}· Cloudflare {firebaseFightcadeService.detectedEdgeColo || '?'} ↔{' '}
+                      {firebaseFightcadeService.getPeerEdgeColo?.(session?.opponentUid) || '?'}
+                    </>
+                  )}
                 </div>
               )}
               <div className="grid grid-cols-2 gap-1.5 pt-1">

@@ -17,16 +17,17 @@ function cleanCc(raw) {
 }
 
 export class NetplayTelemetry {
-  constructor({ countryCodeA = '', countryCodeB = '', isHost = false } = {}) {
+  constructor({ countryCodeA = '', countryCodeB = '', isHost = false, transportMode = '' } = {}) {
     this.startedAt = Date.now();
     this.isHost = Boolean(isHost);
+    this.transportMode = transportMode === 'cloudflare' ? 'cf' : transportMode === 'vps' ? 'vps' : '';
     this.ccA = cleanCc(countryCodeA);
     this.ccB = cleanCc(countryCodeB);
     this.rttCount = 0;
     this.rttSum = 0;
     this.rttMax = 0;
     this.rttHist = new Array(RTT_BUCKETS.length).fill(0);
-    this.pathTx = { dc: 0, 'cf-match': 0, 'vps-ws': 0 };
+    this.pathTx = { dc: 0, match: 0, 'vps-ws': 0 };
     this.emuStats = null;
     this.sent = false;
   }
@@ -83,11 +84,13 @@ export class NetplayTelemetry {
       ccA: this.ccA,
       ccB: this.ccB,
       netType: String(engineStats.networkType || ''),
-      routingMode: String(engineStats.routingMode || ''),
+      // Mode réseau en préfixe (« vps.same_country », « cf.cross_country ») : pas de nouveau champ côté Worker
+      routingMode: `${this.transportMode ? `${this.transportMode}.` : ''}${String(engineStats.routingMode || '')}`,
       p2pState: String(engineStats.p2pState || ''),
       mainPath,
       pathShareDc: totalTx ? Math.round((this.pathTx.dc / totalTx) * 100) : 0,
-      pathShareCf: totalTx ? Math.round((this.pathTx['cf-match'] / totalTx) * 100) : 0,
+      // Part de la salle de match binaire (sur le VPS en mode « vps », sur Cloudflare en mode « cf »)
+      pathShareCf: totalTx ? Math.round((this.pathTx.match / totalTx) * 100) : 0,
       pathShareVps: totalTx ? Math.round((this.pathTx['vps-ws'] / totalTx) * 100) : 0,
       rttAvg: this.rttCount ? Math.round(this.rttSum / this.rttCount) : 0,
       rttP95: Math.min(this._percentile(0.95), Math.round(this.rttMax)),
