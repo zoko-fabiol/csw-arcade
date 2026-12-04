@@ -2238,6 +2238,11 @@
           this.frameTimeSamples = 0;
           this.lastFpsTimer = now;
           this.stats.frameAdvantage = this.currentFrame - this.remoteFrameAdvancement;
+          // Diagnostic : dernière frame du pair reçue sans trou + avancement du pair (détecte un pair muet)
+          this.stats.remoteContigFrame = this.contiguousConfirmedRemoteFrame;
+          this.stats.remoteAdvFrame = this.remoteFrameAdvancement;
+          this.stats.inputDelayEngine = this.INPUT_DELAY;
+          this.stats.peerAckSupport = this.peerSupportsAck ? 1 : 0;
           notifyParent('ROLLBACK_TELEMETRY', { stats: { ...this.stats } });
         }
       }

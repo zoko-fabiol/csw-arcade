@@ -1830,6 +1830,15 @@ export function UnifiedStageModal({
                 <span>Délai : <strong className="text-cyan-300">{p2pStats?.inputDelay ?? inputDelay}f</strong> (rec. {p2pStats?.recommendedDelay ?? 0}f)</span>
                 <span>Moteur : <strong className="text-emerald-300">{p2pStats?.rollbackMode || 'DIRECT'}</strong></span>
               </div>
+              {p2pStats?.diag && (
+                <div className="text-[10px] font-mono text-neutral-400 px-0.5 leading-snug break-all">
+                  Diag : reçus <strong className="text-cyan-300">{p2pStats.diag.pktRecv}</strong> pkt
+                  {' '}(perdus {p2pStats.diag.pktLost}) · frame adv. <strong className="text-cyan-300">{p2pStats.diag.remoteFrame}</strong>
+                  /{p2pStats.diag.remoteAdv} vs local {p2pStats.currentFrame ?? '?'} · délai moteur {p2pStats.diag.engineDelay}f
+                  {' '}· mispred {p2pStats.diag.mispred} · ack {p2pStats.diag.ack} · RTT dc {String(p2pStats.diag.rtt?.dc)}
+                  {' '}/ cf {String(p2pStats.diag.rtt?.['cf-match'])} / vps {String(p2pStats.diag.rtt?.['vps-ws'])}
+                </div>
+              )}
               <div className="grid grid-cols-2 gap-1.5 pt-1">
                 <button
                   type="button"

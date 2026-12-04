@@ -1022,6 +1022,19 @@ export class RollbackP2PEngine {
     if (emuStats.syncStatus) {
       this.stats.syncStatus = emuStats.syncStatus;
     }
+    // Diagnostic panneau 2P : paquets d'inputs du pair réellement reçus par le moteur + RTT par chemin
+    this.stats.diag = {
+      pktRecv: Number(emuStats.pktRecv || 0),
+      pktLost: Number(emuStats.pktLost || 0),
+      remoteFrame: Number(emuStats.remoteContigFrame ?? -1),
+      remoteAdv: Number(emuStats.remoteAdvFrame ?? -1),
+      engineDelay: Number(emuStats.inputDelayEngine ?? -1),
+      ack: Number(emuStats.peerAckSupport || 0),
+      mispred: Number(emuStats.mispredictions || 0),
+      rtt: Object.fromEntries(
+        Object.entries(this.pathArbiter?.paths || {}).map(([k, p]) => [k, p.open ? (p.rttMs ?? '?') : 'x'])
+      ),
+    };
     this.emitStats();
   }
 
