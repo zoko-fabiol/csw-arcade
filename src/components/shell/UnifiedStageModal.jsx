@@ -84,16 +84,42 @@ export function UnifiedStageModal({
   const p2pStats = showNetplayHud ? localP2pStats : null;
   const [inputDelay, setInputDelay] = useState(settings?.netplay?.inputDelay ?? 2);
 
+  // Ce composant (écran de jeu complet) partage le thread principal avec l'émulateur (iframe même origine) : le
+  // re-rendre à chaque statistique réseau (~1/s) provoquait une micro-saccade périodique sur mobile. Panneaux fermés,
+  // on ne le re-rend que si ce qu'affiche le badge change (état, voie, ping arrondi à 5 ms, délai).
+  const latestP2pStatsRef = useRef(null);
+  const lastP2pBadgeKeyRef = useRef('');
+  const p2pStatsDetailRef = useRef(false);
   useEffect(() => {
     if (!session?.isNetplay || !p2pEngine?.subscribeStats) {
+      latestP2pStatsRef.current = null;
       setLocalP2pStats(null);
       return undefined;
     }
-    return p2pEngine.subscribeStats((st) => setLocalP2pStats(st));
+    return p2pEngine.subscribeStats((st) => {
+      latestP2pStatsRef.current = st;
+      const key = [
+        st?.p2pState,
+        st?.activePath,
+        Math.round(Number(st?.pingMs || 0) / 5),
+        Math.round(Number(st?.delayRttMs || 0) / 10),
+        st?.inputDelay,
+        st?.syncStatus,
+      ].join('|');
+      if (!p2pStatsDetailRef.current && key === lastP2pBadgeKeyRef.current) return;
+      lastP2pBadgeKeyRef.current = key;
+      setLocalP2pStats(st);
+    });
   }, [session?.isNetplay, p2pEngine]);
   const [autoHealSync, setAutoHealSync] = useState(true);
   const [touchPadVisible, setTouchPadVisible] = useState(() => detectDefaultTouchPad());
   const [netplayPanelOpen, setNetplayPanelOpen] = useState(false);
+  useEffect(() => {
+    // Panneau réseau / menus ouverts : statistiques détaillées en direct (rollbacks, diag…), sinon badge seulement
+    const detail = Boolean(netplayPanelOpen || quickMenuOpen || pauseMenuOpen);
+    p2pStatsDetailRef.current = detail;
+    if (detail && latestP2pStatsRef.current) setLocalP2pStats(latestP2pStatsRef.current);
+  }, [netplayPanelOpen, quickMenuOpen, pauseMenuOpen]);
   const [opponentLeftModal, setOpponentLeftModal] = useState(null); // { name, reason }
   const [rematchInviteFrom, setRematchInviteFrom] = useState(null); // string senderName
   const [rematchPending, setRematchPending] = useState(false);
@@ -140,14 +166,16 @@ export function UnifiedStageModal({
   useEffect(() => {
     if (!session?.isNetplay || !iframeRef.current?.contentWindow) return;
     try {
-      if (typeof localP2pStats?.pingMs === 'number' && localP2pStats.pingMs > 0) {
+      // Le délai d'input se cale sur ping + marge de jitter (delayRttMs), le ping affiché reste le plancher réseau
+      const calibRtt = Number(localP2pStats?.delayRttMs || localP2pStats?.pingMs || 0);
+      if (calibRtt > 0) {
         iframeRef.current.contentWindow.postMessage(
-          { type: 'SET_PEER_PING', pingMs: localP2pStats.pingMs },
+          { type: 'SET_PEER_PING', pingMs: calibRtt },
           window.location.origin
         );
       }
     } catch {}
-  }, [session?.isNetplay, localP2pStats?.pingMs]);
+  }, [session?.isNetplay, localP2pStats?.pingMs, localP2pStats?.delayRttMs]);
 
   const getMyDisplayName = () =>
     userProfileRef.current?.displayName ||

@@ -69,19 +69,28 @@ export function getRelayDelayForCandidate(candidateText = '', candidateUrl = '',
 }
 
 export class PathArbiter {
-  constructor({ hysteresisMs = 15, staleMs = 4500, rxSilenceFailoverMs = 250, maxBufferedBytes = 16384 } = {}) {
+  constructor({
+    hysteresisMs = 15,
+    staleMs = 4500,
+    rxSilenceFailoverMs = 250,
+    pingSilenceFailoverMs = 1600,
+    minDwellMs = 3000,
+    maxBufferedBytes = 16384,
+  } = {}) {
     this.hysteresisMs = hysteresisMs;
     this.staleMs = staleMs;
     this.rxSilenceFailoverMs = rxSilenceFailoverMs;
+    // Chemin qui ne reçoit que des PONG (l'adversaire envoie ses inputs ailleurs) : silence jugé sur la cadence des sondes
+    this.pingSilenceFailoverMs = pingSilenceFailoverMs;
+    // Durée minimale sur une voie avant de rebasculer pour une simple différence de RTT (anti-oscillation 4G)
+    this.minDwellMs = minDwellMs;
     this.maxBufferedBytes = maxBufferedBytes;
     this.activePath = 'dc';
     this.isDirectP2P = false;
     this.lastActiveTxAt = 0;
-    this.paths = {
-      dc: { open: false, rttMs: null, lastRttAt: 0, lastRxAt: 0, buffered: 0, silentUntil: 0 },
-      'cf-match': { open: false, rttMs: null, lastRttAt: 0, lastRxAt: 0, buffered: 0, silentUntil: 0 },
-      'vps-ws': { open: false, rttMs: null, lastRttAt: 0, lastRxAt: 0, buffered: 0, silentUntil: 0 },
-    };
+    this.lastSwitchAt = 0;
+    const mk = () => ({ open: false, rttMs: null, lastRttAt: 0, lastRxAt: 0, buffered: 0, silentUntil: 0, streamingUntil: 0 });
+    this.paths = { dc: mk(), 'cf-match': mk(), 'vps-ws': mk() };
   }
 
   setPathStatus(name, { open, buffered = 0 } = {}) {
@@ -105,6 +114,8 @@ export class PathArbiter {
   recordRx(name, now = Date.now()) {
     const p = this.paths[name];
     if (p) {
+      // Réceptions rapprochées (< 100 ms) = l'adversaire diffuse ses inputs 60 Hz sur CE chemin
+      if (p.lastRxAt > 0 && now - p.lastRxAt < 100) p.streamingUntil = now + 1000;
       p.lastRxAt = now;
       p.silentUntil = 0;
     }
@@ -133,14 +144,17 @@ export class PathArbiter {
       return this.activePath;
     }
 
-    // Détection de coupure silencieuse sur le chemin actif (> 250 ms sans RX malgré envoi actif)
+    // Détection de coupure silencieuse sur le chemin actif malgré envoi actif. Le seuil court (250 ms) ne vaut que si
+    // l'adversaire diffuse ses inputs sur ce chemin ; sinon on n'y reçoit que nos PONG (toutes les 500 ms) et un seuil
+    // court faisait osciller la voie en permanence dès que les deux joueurs n'avaient pas choisi le même chemin.
     const cur = this.paths[this.activePath];
+    const silenceMs = cur && now < (cur.streamingUntil || 0) ? this.rxSilenceFailoverMs : this.pingSilenceFailoverMs;
     const curSilent = Boolean(
       cur &&
       this.lastActiveTxAt > 0 &&
       now - this.lastActiveTxAt < 600 &&
       cur.lastRxAt > 0 &&
-      now - cur.lastRxAt > this.rxSilenceFailoverMs
+      now - cur.lastRxAt > silenceMs
     );
     if (curSilent) {
       cur.silentUntil = now + 2000;
@@ -148,23 +162,32 @@ export class PathArbiter {
 
     const nonSilent = candidates.filter((n) => now >= (this.paths[n]?.silentUntil || 0));
     const pool = nonSilent.length > 0 ? nonSilent : candidates;
+    const curUsable = pool.includes(this.activePath) && !curSilent;
 
-    let best = pool.includes(this.activePath) && !curSilent ? this.activePath : pool[0];
+    let best = curUsable ? this.activePath : pool[0];
     let bestRtt = this.paths[best]?.lastRttAt && now - this.paths[best].lastRttAt < this.staleMs ? this.paths[best].rttMs : null;
 
-    for (const name of pool) {
-      const p = this.paths[name];
-      const fresh = p.lastRttAt > 0 && now - p.lastRttAt < this.staleMs;
-      const rtt = fresh ? p.rttMs : null;
-      if (rtt === null) continue;
-      if (bestRtt === null || rtt + this.hysteresisMs < bestRtt) {
-        best = name;
-        bestRtt = rtt;
+    // Voie active saine : on n'en change pour un meilleur RTT qu'après un temps minimal, et seulement si le gain dépasse
+    // max(hystérésis, 20 % du RTT) — sur 4G le RTT fluctue de ±30 % et chaque bascule désordonne les paquets.
+    const dwellLocked = curUsable && this.lastSwitchAt > 0 && now - this.lastSwitchAt < this.minDwellMs;
+    if (!dwellLocked) {
+      for (const name of pool) {
+        const p = this.paths[name];
+        const fresh = p.lastRttAt > 0 && now - p.lastRttAt < this.staleMs;
+        const rtt = fresh ? p.rttMs : null;
+        if (rtt === null) continue;
+        // Marge uniquement pour PROTÉGER une voie active saine ; si on doit la quitter, on prend simplement la plus rapide
+        const margin = bestRtt === null || !curUsable ? 0 : Math.max(this.hysteresisMs, Math.round(bestRtt * 0.2));
+        if (bestRtt === null || rtt + margin < bestRtt) {
+          best = name;
+          bestRtt = rtt;
+        }
       }
     }
 
     if (best !== this.activePath) {
       this.lastActiveTxAt = 0;
+      this.lastSwitchAt = now;
     }
     this.activePath = best;
     return best;

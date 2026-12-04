@@ -58,7 +58,8 @@ test('PathArbiter : P2P Direct verrouille dc, bascule auto Cloudflare Edge <-> V
   arbiter.recordRtt('vps-ws', 112, now + 100);
   assert.equal(arbiter.selectPath(now + 100), 'cf-match');
 
-  // Failover < 250 ms si cf-match devient silencieux en réception -> bascule sur vps-ws (< dc)
+  // Failover < 250 ms si cf-match (sur lequel l'adversaire diffusait ses inputs) devient silencieux -> vps-ws (< dc)
+  arbiter.recordRx('cf-match', now - 50);
   arbiter.recordRx('cf-match', now);
   arbiter.recordTx('cf-match', now + 260);
   assert.equal(arbiter.selectPath(now + 300), 'vps-ws');
@@ -67,4 +68,43 @@ test('PathArbiter : P2P Direct verrouille dc, bascule auto Cloudflare Edge <-> V
   arbiter.setPathStatus('vps-ws', { open: true, buffered: 32000 });
   arbiter.recordRx('dc', now + 350);
   assert.equal(arbiter.selectPath(now + 350), 'dc');
+});
+
+test("PathArbiter : pas d'oscillation quand l'adversaire n'envoie que des PONG sur la voie active", () => {
+  const arbiter = new PathArbiter();
+  const t0 = 50000;
+  arbiter.setPathStatus('dc', { open: true });
+  arbiter.setPathStatus('cf-match', { open: true });
+  arbiter.recordRtt('dc', 300, t0);
+  arbiter.recordRtt('cf-match', 200, t0);
+  assert.equal(arbiter.selectPath(t0), 'cf-match');
+  // Seuls nos PONG reviennent sur cf-match (toutes les 500 ms) : 400 ms sans RX n'est PAS une coupure
+  arbiter.recordRx('cf-match', t0);
+  arbiter.recordTx('cf-match', t0 + 390);
+  assert.equal(arbiter.selectPath(t0 + 400), 'cf-match');
+  // … mais 1,7 s sans aucun PONG en est une
+  arbiter.recordTx('cf-match', t0 + 1690);
+  arbiter.recordRtt('dc', 300, t0 + 1690);
+  assert.equal(arbiter.selectPath(t0 + 1700), 'dc');
+});
+
+test('PathArbiter : temps minimal sur une voie et marge de 20 % avant de rebasculer pour le RTT', () => {
+  const arbiter = new PathArbiter();
+  const t0 = 90000;
+  arbiter.setPathStatus('dc', { open: true });
+  arbiter.setPathStatus('cf-match', { open: true });
+  arbiter.recordRtt('dc', 400, t0);
+  arbiter.recordRtt('cf-match', 250, t0);
+  assert.equal(arbiter.selectPath(t0), 'cf-match');
+  // dc devient bien meilleur mais on vient de basculer : on reste (anti-oscillation)
+  for (let i = 0; i < 6; i++) arbiter.recordRtt('dc', 120, t0 + 100);
+  assert.equal(arbiter.selectPath(t0 + 1000), 'cf-match');
+  // Après le temps minimal, un gain net (> 20 %) fait basculer
+  arbiter.recordRtt('cf-match', 250, t0 + 3500);
+  arbiter.recordRtt('dc', 120, t0 + 3500);
+  assert.equal(arbiter.selectPath(t0 + 3500), 'dc');
+  // Un gain faible (< 20 %) ne fait pas rebasculer, même après le temps minimal
+  for (let i = 0; i < 8; i++) arbiter.recordRtt('cf-match', 105, t0 + 7000);
+  arbiter.recordRtt('dc', 120, t0 + 7000);
+  assert.equal(arbiter.selectPath(t0 + 7000), 'dc');
 });

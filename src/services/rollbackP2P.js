@@ -367,14 +367,15 @@ export class RollbackP2PEngine {
     const clampedSrc = Math.max(1, Math.min(2500, Math.round(rawRttMs)));
     this.pathArbiter.recordRtt(src, clampedSrc);
     this._syncPathStatuses();
-    // Le ping affiché ET le délai d'input doivent refléter le chemin qui transporte réellement les inputs (voie active),
-    // pas le minimum de tous les chemins : un chemin à RTT aberrant (2 ms) ne doit jamais faire tomber le délai à 0.
+    // Le ping affiché ET le délai d'input doivent refléter le chemin qui transporte réellement les inputs (voie active).
+    // Les sondes des autres chemins ne servent qu'à l'arbitre : les mélanger faisait sauter le ping d'un chemin à l'autre.
     const activeName = this.pathArbiter.activePath;
-    if (src !== activeName) {
-      const active = this.pathArbiter.paths?.[activeName];
-      const fresh = active?.open && active.rttMs != null && Date.now() - active.lastRttAt < 4500;
-      if (fresh) rawRttMs = active.rttMs;
+    if (activeName !== this._pingWindowPath) {
+      // Changement de voie : la fenêtre de mesure repart de zéro (sinon le minimum de l'ancien chemin reste affiché)
+      this._pingWindowPath = activeName;
+      this.rttSamples = [];
     }
+    if (src !== activeName && this.rttSamples.length > 0) return;
     // Un PONG en retard à cause d'un thread JS saturé (émulateur) n'est PAS de la latence réseau :
     // on le borne avec le RTT ICE natif — UNIQUEMENT pour le DataChannel (la paire ICE ne décrit pas Cloudflare/VPS WS).
     const iceRtt = Number(this.stats.iceRttMs || 0);
@@ -390,24 +391,24 @@ export class RollbackP2PEngine {
     const clamped = Math.max(1, Math.min(2500, Math.round(rawRttMs)));
     this.telemetry?.addRtt(clamped);
     this.rttSamples.push(clamped);
-    if (this.rttSamples.length > 7) this.rttSamples.shift();
+    if (this.rttSamples.length > 12) this.rttSamples.shift();
     const sorted = [...this.rttSamples].sort((a, b) => a - b);
-    // Filtrer les pics ponctuels (compilation WASM / bufferbloat Wi-Fi) en prenant le 30e percentile
-    const p30Idx = Math.max(0, Math.floor((sorted.length - 1) * 0.3));
-    const sample = sorted[p30Idx];
+    // Le RTT réseau est un PLANCHER : les échantillons plus hauts viennent surtout du thread JS occupé (émulation,
+    // rollback, rendu React) chez l'un ou l'autre joueur. On affiche donc le minimum glissant (~6 s), et la
+    // dispersion au-dessus de ce plancher (p75 - min) sert de jitter pour la marge du délai d'input.
+    const floor = sorted[0];
+    const p75 = sorted[Math.min(sorted.length - 1, Math.floor((sorted.length - 1) * 0.75))];
 
-    // Lissage EWMA + calcul du jitter pour stabiliser le ping
-    const alpha = Number(this.regionalProfile?.ewmaAlpha || 0.28);
     if (!this.smoothedRttMs) {
-      this.smoothedRttMs = sample;
+      this.smoothedRttMs = floor;
       this.jitterMs = 0;
     } else {
-      const diff = Math.abs(sample - this.smoothedRttMs);
-      this.jitterMs = Math.round(this.jitterMs * 0.75 + diff * 0.25);
-      this.smoothedRttMs = Math.round(this.smoothedRttMs * (1 - alpha) + sample * alpha);
+      this.smoothedRttMs = Math.round(this.smoothedRttMs * 0.6 + floor * 0.4);
     }
+    this.jitterMs = Math.round(this.jitterMs * 0.6 + Math.max(0, p75 - floor) * 0.4);
 
     const effectiveRtt = this.smoothedRttMs + Math.round(this.jitterMs * 1.1);
+    this.stats.delayRttMs = effectiveRtt;
     // Courbe Fightcade 2 : 0f < 28ms, 1f < 65ms, 2f < 115ms, 3f < 170ms, 4f > 170ms
     const rawRec = effectiveRtt <= 28 ? 0 : effectiveRtt <= 65 ? 1 : effectiveRtt <= 115 ? 2 : effectiveRtt <= 170 ? 3 : 4;
     const minD = Number(this.regionalProfile?.minDelay || 0);
@@ -1371,8 +1372,21 @@ export class RollbackP2PEngine {
       lagLast = now;
     }, 250);
     let tick = 0;
+    let halfTick = 0;
     this.pingInterval = setInterval(() => {
       if (this.destroyed) return;
+      halfTick += 1;
+      // Toutes les 500 ms : sonde de la voie active (9 octets). Donne assez d'échantillons pour un plancher de ping
+      // fiable, et garantit un PONG régulier sur la voie active même si l'adversaire envoie ses inputs ailleurs.
+      const activeNow = this.pathArbiter.activePath;
+      if (activeNow === 'dc' && this.udpChannel?.readyState === 'open') {
+        try { this._sendBinaryPing('dc'); } catch {}
+      } else if (activeNow === 'cf-match') {
+        try { this._sendBinaryPing('cf-match'); } catch {}
+      } else if (activeNow === 'vps-ws' && this.onRelayButtonFallback) {
+        try { this.onRelayButtonFallback({ syncType: 'PING', t: performance.now(), preferredTransport: 'vps' }); } catch {}
+      }
+      if (halfTick % 2 !== 0) return;
       tick += 1;
       this.stats.loopLagMs = Math.max(0, Math.round(lagMax));
       lagMax = 0;
@@ -1380,7 +1394,7 @@ export class RollbackP2PEngine {
       if (tick % 2 === 0) this._refreshIcePathType();
       if (this.udpChannel?.readyState === 'open') {
         try {
-          this._sendBinaryPing('dc');
+          if (activeNow !== 'dc') this._sendBinaryPing('dc');
           // Keepalive bitmask uniquement si le canal GGPO direct (0x5A @ 60 Hz) n'est pas actif
           if (!this.directPort) {
             const buf = new ArrayBuffer(7);
@@ -1397,12 +1411,14 @@ export class RollbackP2PEngine {
       // Sonde légère des chemins auxiliaires toutes les 2s uniquement si pas en P2P Direct (arbitrage CF Edge vs VPS)
       const needAuxProbe = !this.icePathState || this.icePathState !== 'p2p-direct' || this.udpChannel?.readyState !== 'open';
       if (needAuxProbe && (tick % 2 === 1 || this.udpChannel?.readyState !== 'open')) {
-        try { this._sendBinaryPing('cf-match'); } catch {}
-        if (this.onRelayButtonFallback) {
+        if (activeNow !== 'cf-match') {
+          try { this._sendBinaryPing('cf-match'); } catch {}
+        }
+        if (activeNow !== 'vps-ws' && this.onRelayButtonFallback) {
           try { this.onRelayButtonFallback({ syncType: 'PING', t: performance.now(), preferredTransport: 'vps' }); } catch {}
         }
       }
-    }, 1000);
+    }, 500);
   }
 
   sendButtonEvent(buttonIdx, pressed) {

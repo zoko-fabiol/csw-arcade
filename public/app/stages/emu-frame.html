@@ -1173,6 +1173,7 @@
         this.lastConfirmedRemoteMask = 0;
         this.peerAckedLocalFrame = cleanFrame - 1;
         this.lastRxSeq = -1;
+        this.estLocalAdv = 0;
 
         this.localLiveMask = 0;
         this.pulseFrames.fill(0);
@@ -1439,11 +1440,15 @@
         }
         // Courbe Fightcade 2 : verrouillée AVANT Frame 0 (jamais de mutation en plein match)
         if (this.manualInputDelay || this.currentFrame > 0 || this.initialFrame0Sent) return;
+        // Au-delà de 170 ms, plafonner à 4f laissait 7 à 10 frames à rattraper par rollback (≈ limite MAX_ROLLBACK) :
+        // gros rollbacks coûteux sur mobile + attentes = saccades. On répartit : plus de délai, moins de rollback.
         const suggested =
           this.peerPingMs <= 28 ? 0 :
           this.peerPingMs <= 65 ? 1 :
           this.peerPingMs <= 115 ? 2 :
-          this.peerPingMs <= 170 ? 3 : 4;
+          this.peerPingMs <= 170 ? 3 :
+          this.peerPingMs <= 240 ? 4 :
+          this.peerPingMs <= 320 ? 5 : 6;
         this.INPUT_DELAY = suggested;
       }
 
@@ -1549,7 +1554,8 @@
         for (let k = 0; k < 12; k++) {
           view.setUint16(7 + k * 2, this.getScheduledLocalMask(targetFrame - k), false);
         }
-        const localAdv = Math.max(-64, Math.min(64, Math.round(this.currentFrame - this.remoteFrameAdvancement)));
+        const advEstimate = typeof this.estLocalAdv === 'number' ? this.estLocalAdv : this.currentFrame - this.remoteFrameAdvancement;
+        const localAdv = Math.max(-64, Math.min(64, Math.round(advEstimate)));
         view.setInt8(31, localAdv);
         view.setUint8(32, this.INPUT_DELAY & 0x0f);
         view.setUint8(33, this.syncGen & 0xff);
@@ -2678,11 +2684,18 @@
           this.accumulatorMs -= this.FRAME_TIME_MS;
         }
 
-        // 5. Lissage EMA de l'avantage de frame (Time-Sync symétrique convergent Fightcade 2)
-        const rawLocalAdv = peerActive ? this.currentFrame - this.remoteFrameAdvancement : 0;
+        // 5. Lissage de l'avantage de frame (Time-Sync symétrique Fightcade 2/GGPO).
+        // Sur 4G les paquets arrivent par rafales : entre deux rafales, « frame locale - dernière frame reçue » montait
+        // en dents de scie (+1 par frame) et le lissage nerveux (18 %/tick) déclenchait sauts et doublements de frame
+        // en continu (saccades). On extrapole donc l'avancée du pair depuis le dernier paquet (bornée à 6 frames) et on
+        // lisse sur ~0,4 s. Le même estimateur est envoyé au pair (octet 31) pour que les deux côtés restent cohérents.
+        const sincePktFrames = (now - this.lastRemotePacketMs) / this.FRAME_TIME_MS - 1;
+        const peerExtrap = peerActive ? Math.max(0, Math.min(6, sincePktFrames)) : 0;
+        const rawLocalAdv = peerActive ? this.currentFrame - (this.remoteFrameAdvancement + peerExtrap) : 0;
+        this.estLocalAdv = rawLocalAdv;
         const rawRemoteAdv = peerActive ? (this.peerReportedAdvantage || 0) : 0;
-        this.smoothedLocalAdv = this.smoothedLocalAdv * 0.82 + rawLocalAdv * 0.18;
-        this.smoothedRemoteAdv = this.smoothedRemoteAdv * 0.82 + rawRemoteAdv * 0.18;
+        this.smoothedLocalAdv = this.smoothedLocalAdv * 0.93 + rawLocalAdv * 0.07;
+        this.smoothedRemoteAdv = this.smoothedRemoteAdv * 0.93 + rawRemoteAdv * 0.07;
         const smoothedRift = peerActive ? (this.smoothedLocalAdv - this.smoothedRemoteAdv) * 0.5 : 0;
         this.stats.smoothedRift = Math.round(smoothedRift * 10) / 10;
 
@@ -2727,8 +2740,8 @@
           this.stallHoldSinceMs = 0;
         }
 
-        // 5B. Ralentissement doux si en avance au-delà de la zone morte (+1.2 frames) : max 1 frame sautée tous les 4 à 10 ticks
-        if (peerActive && smoothedRift >= 1.2) {
+        // 5B. Ralentissement doux si en avance au-delà de la zone morte (+1.5 frame) : max 1 frame sautée tous les 4 à 10 ticks
+        if (peerActive && smoothedRift >= 1.5) {
           this.paceHoldCounter += 1;
           const skipPeriod = Math.max(4, Math.min(10, Math.round(12 - smoothedRift * 1.6)));
           if (this.paceHoldCounter >= skipPeriod) {
@@ -2773,7 +2786,9 @@
         // 6. Rattrapage convergent Fightcade 2 : si en retard (<= -1.5f), 1 frame bonus tous les 4 ticks (ou rapide si retard >= 8f)
         if (this.catchUpCooldown > 0) this.catchUpCooldown -= 1;
         const isSeverelyBehind = peerActive && smoothedRift <= -8;
-        const needsSmoothCatchUp = peerActive && smoothedRift <= -1.5 && this.catchUpCooldown === 0;
+        // Rattrapage doux à partir de -2 frames (au lieu de -1,5) : chaque frame bonus coûte une émulation de plus dans le
+        // même tick, ce qui se voit sur mobile ; la zone morte élargie évite d'alterner ralenti/accéléré pour du bruit.
+        const needsSmoothCatchUp = peerActive && smoothedRift <= -2 && this.catchUpCooldown === 0;
         const needsClockCatchUp = !isNative60Hz && this.accumulatorMs >= this.FRAME_TIME_MS * 1.85;
         if (
           this.currentFrame >= 4 &&
