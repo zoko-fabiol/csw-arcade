@@ -290,12 +290,24 @@ export class RollbackP2PEngine {
     if (!this.pc || typeof this.pc.getStats !== 'function' || this.destroyed) return;
     this.pc.getStats().then((report) => {
       if (this.destroyed) return;
+      // La paire RÉELLEMENT utilisée (transport.selectedCandidatePairId) : après un redémarrage ICE, d'anciennes paires
+      // « succeeded + nominated » restent dans le rapport avec un RTT périmé (ex. 2 ms) qui faussait ping et délai.
       let nominatedPair = null;
       report.forEach((stat) => {
-        if (stat.type === 'candidate-pair' && stat.state === 'succeeded' && stat.nominated) {
-          nominatedPair = stat;
+        if (stat.type === 'transport' && stat.selectedCandidatePairId) {
+          const sel = report.get(stat.selectedCandidatePairId);
+          if (sel) nominatedPair = sel;
         }
       });
+      if (!nominatedPair) {
+        report.forEach((stat) => {
+          if (stat.type === 'candidate-pair' && stat.state === 'succeeded' && stat.nominated && stat.selected !== false) {
+            if (!nominatedPair || (stat.lastPacketReceivedTimestamp || 0) > (nominatedPair.lastPacketReceivedTimestamp || 0)) {
+              nominatedPair = stat;
+            }
+          }
+        });
+      }
       if (!nominatedPair) return;
       const localCand = report.get(nominatedPair.localCandidateId);
       const remoteCand = report.get(nominatedPair.remoteCandidateId);
@@ -355,15 +367,24 @@ export class RollbackP2PEngine {
     const clampedSrc = Math.max(1, Math.min(2500, Math.round(rawRttMs)));
     this.pathArbiter.recordRtt(src, clampedSrc);
     this._syncPathStatuses();
-    // Meilleur RTT mesuré par l'Arbitre sur les chemins sains (DC / Cloudflare /ws/match / VPS WS)
-    const bestArbiter = this.pathArbiter.getBestRttMs();
-    if (bestArbiter !== null && bestArbiter < rawRttMs) {
-      rawRttMs = bestArbiter;
+    // Le ping affiché ET le délai d'input doivent refléter le chemin qui transporte réellement les inputs (voie active),
+    // pas le minimum de tous les chemins : un chemin à RTT aberrant (2 ms) ne doit jamais faire tomber le délai à 0.
+    const activeName = this.pathArbiter.activePath;
+    if (src !== activeName) {
+      const active = this.pathArbiter.paths?.[activeName];
+      const fresh = active?.open && active.rttMs != null && Date.now() - active.lastRttAt < 4500;
+      if (fresh) rawRttMs = active.rttMs;
     }
     // Un PONG en retard à cause d'un thread JS saturé (émulateur) n'est PAS de la latence réseau :
-    // on le borne avec le RTT ICE réel mesuré par la pile réseau native (STUN consent), hors boucle JS.
+    // on le borne avec le RTT ICE natif — UNIQUEMENT pour le DataChannel (la paire ICE ne décrit pas Cloudflare/VPS WS).
     const iceRtt = Number(this.stats.iceRttMs || 0);
-    if (iceRtt > 0 && performance.now() - (this._iceRttAt || 0) < 6000 && rawRttMs > iceRtt * 1.45 + 45) {
+    if (
+      src === 'dc' &&
+      activeName === 'dc' &&
+      iceRtt >= 5 &&
+      performance.now() - (this._iceRttAt || 0) < 6000 &&
+      rawRttMs > iceRtt * 1.45 + 45
+    ) {
       rawRttMs = iceRtt + Math.min(45, Number(this.stats.loopLagMs || 0));
     }
     const clamped = Math.max(1, Math.min(2500, Math.round(rawRttMs)));

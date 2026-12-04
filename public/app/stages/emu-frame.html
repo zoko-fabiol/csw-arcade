@@ -2686,8 +2686,10 @@
         const smoothedRift = peerActive ? (this.smoothedLocalAdv - this.smoothedRemoteAdv) * 0.5 : 0;
         this.stats.smoothedRift = Math.round(smoothedRift * 10) / 10;
 
-        // 5A. Garde d'horizon Rollback GGPO adaptative : jamais bloquer pendant le boot BIOS (< 60f) ni dépasser 250ms (anti-écran noir 4G !)
-        const effectiveHorizon = Math.min(20, Math.max(this.MAX_ROLLBACK, Math.ceil((this.peerPingMs || 30) / 16.67) + 4));
+        // 5A. Garde d'horizon Rollback GGPO : ne JAMAIS avancer plus loin que ce que le rollback sait corriger.
+        // Au-delà de MAX_ROLLBACK frames non confirmées, une mauvaise prédiction devient définitive (désync silencieuse :
+        // chaque appareil joue alors SON propre match). On attend donc le pair, comme Fightcade/GGPO.
+        const effectiveHorizon = this.MAX_ROLLBACK;
         const unconfirmedFrames = this.currentFrame - this.contiguousConfirmedRemoteFrame;
         if (
           peerActive &&
@@ -2701,13 +2703,26 @@
           if (this.stallResendCounter === 0) {
             this.send0x5APacket(Math.max(0, this.lastScheduledLocalFrame));
           }
-          if (now - this.stallHoldSinceMs < 250) {
+          if (now - this.stallHoldSinceMs < 1500) {
             this.stats.stallMs += dt;
             return;
           }
-          // Après 250 ms max de pause, relâcher pour 600 ms afin que le jeu ne fige JAMAIS sur un écran noir
+          // Coupure > 1,5 s alors que le pair émet encore : on relâche pour ne pas figer, mais les frames jouées « à l'aveugle »
+          // ne seront plus corrigeables -> resynchronisation par savestate de l'hôte (sinon désync permanente).
           this.stallHoldSinceMs = 0;
           this.stallCooldownUntilMs = now + 600;
+          if (netplayPlayerIndex === 1) {
+            this.requestDesyncRecovery(this.contiguousConfirmedRemoteFrame + 1);
+          } else if (
+            netplayPlayerIndex === 0 &&
+            this.hostSetupCompleted &&
+            !this.pendingHostExportSlot &&
+            now - (this.lastHostStallResyncMs || 0) > 20000
+          ) {
+            this.lastHostStallResyncMs = now;
+            this.stats.desyncRequests += 1;
+            this.pendingHostExportSlot = 'resync';
+          }
         } else {
           this.stallHoldSinceMs = 0;
         }
