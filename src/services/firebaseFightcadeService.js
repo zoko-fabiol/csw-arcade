@@ -591,7 +591,8 @@ class FirebaseFightcadeService {
     }
   }
 
-  openMatchEdgeChannel(challengeId, { onBinary, onJson, onOpen } = {}) {
+  openMatchEdgeChannel(challengeId, { onBinary, onJson, onOpen, peerCountryCode = '' } = {}) {
+    const pcc = /^[A-Za-z]{2}$/.test(String(peerCountryCode || '')) ? String(peerCountryCode).toUpperCase() : '';
     this.closeMatchEdgeChannel();
     if (typeof window === 'undefined' || !challengeId) return () => {};
     this.matchSocketId = challengeId;
@@ -600,7 +601,7 @@ class FirebaseFightcadeService {
     const connectMatchWs = () => {
       if (this.matchSocketId !== challengeId) return;
       try {
-        const url = `wss://csw-arcade-signaling.clausephwandji044.workers.dev/ws/match/${encodeURIComponent(challengeId)}?uid=${encodeURIComponent(this.identity?.uid || '')}`;
+        const url = `wss://csw-arcade-signaling.clausephwandji044.workers.dev/ws/match/${encodeURIComponent(challengeId)}?uid=${encodeURIComponent(this.identity?.uid || '')}${pcc ? `&pcc=${pcc}` : ''}`;
         const sock = new WebSocket(url);
         sock.binaryType = 'arraybuffer';
         this.matchSocket = sock;

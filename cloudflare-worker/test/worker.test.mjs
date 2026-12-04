@@ -86,6 +86,8 @@ function createTestEnv() {
   const roomObjects = new Map();
   const hubCtx = createFakeDoCtx();
   const hub = new SignalingHubDO(hubCtx, {});
+  const hubGets = [];
+  const aePoints = [];
   return {
     CLOUDFLARE_TURN_KEY_ID: '8359ae79314f32ee98e0ed87b257d524',
     CLOUDFLARE_TURN_API_TOKEN: '',
@@ -101,8 +103,22 @@ function createTestEnv() {
       getByName() {
         return wrapStub(hub);
       },
+      idFromName(name) {
+        return { name };
+      },
+      get(id, opts) {
+        hubGets.push({ name: id?.name, opts: opts || null });
+        return wrapStub(hub);
+      },
+    },
+    NETPLAY_AE: {
+      writeDataPoint(point) {
+        aePoints.push(point);
+      },
     },
     _hub: hub,
+    _hubGets: hubGets,
+    _aePoints: aePoints,
   };
 }
 
@@ -365,4 +381,60 @@ test('SignalingHubDO : /ws/match/:matchId relaye les trames binaires brutes 0x5A
   assert.equal(m2.sent.length, 1);
   assert.equal(m1.sent.length, 0);
   assert.deepEqual(new Uint8Array(m2.sent[0]), pkt);
+});
+
+test('matchPlacement : salle placée entre les deux joueurs (minimax RTT)', async () => {
+  const { zoneForCountry, pickLocationHint } = await import('../src/matchPlacement.js');
+  assert.equal(zoneForCountry('CM'), 'wafr');
+  assert.equal(zoneForCountry('FR'), 'weur');
+  assert.equal(zoneForCountry('US', { longitude: '-122.4' }), 'wnam');
+  assert.equal(zoneForCountry('US', { longitude: '-77.0' }), 'enam');
+  assert.equal(zoneForCountry('', { continent: 'SA' }), 'sam');
+  assert.equal(zoneForCountry('ZZ'), null);
+  // Afrique centrale <-> Europe, et même Afrique centrale <-> Afrique centrale : le trafic passe par l'Europe
+  assert.equal(pickLocationHint('wafr', 'weur'), 'weur');
+  assert.equal(pickLocationHint('wafr', 'wafr'), 'weur');
+  assert.equal(pickLocationHint('apac', 'oc'), 'apac');
+  assert.equal(pickLocationHint('weur', null), 'weur');
+  assert.equal(pickLocationHint(null, null), null);
+});
+
+test('Worker : /ws/match/:matchId passe un locationHint calculé depuis cf.country + ?pcc=', async () => {
+  const env = createTestEnv();
+  const req = new Request('https://example.workers.dev/ws/match/abc123?uid=u1&pcc=FR', {
+    headers: { Upgrade: 'websocket' },
+  });
+  Object.defineProperty(req, 'cf', { value: { country: 'CM', continent: 'AF' } });
+  try { await worker.fetch(req, env); } catch { /* WebSocketPair absent sous Node : seule la résolution du stub nous intéresse */ }
+  assert.equal(env._hubGets.length, 1);
+  assert.equal(env._hubGets[0].name, 'match:abc123');
+  assert.deepEqual(env._hubGets[0].opts, { locationHint: 'weur' });
+});
+
+test('Worker : /api/netplay-report valide, nettoie et écrit dans Analytics Engine', async () => {
+  const env = createTestEnv();
+  const report = {
+    v: 1, durationS: 120, frames: 7200, role: 'host', ccA: 'cm', ccB: 'FR', netType: '4g',
+    routingMode: 'cross_country', p2pState: 'turn-udp', mainPath: 'dc', rttAvg: 140, rttP95: 200,
+    rttMax: 410, jitter: 18, inputDelay: 3, rollbacks: 900, mispredictions: 1200, lossPct: 2.5,
+    extFramesRecovered: 40, holeFillFrames: 0, stallMs: 300, desyncRequests: 0, avgFrameMs: 4.2,
+    pathShareDc: 100, pathShareCf: 0, pathShareVps: 0, uid: 'NE-DOIT-PAS-ETRE-STOCKE',
+  };
+  const res = await worker.fetch(new Request('https://example.workers.dev/api/netplay-report', {
+    method: 'POST', headers: { 'Content-Type': 'text/plain' }, body: JSON.stringify(report),
+  }), env);
+  assert.equal(res.status, 204);
+  assert.equal(env._aePoints.length, 1);
+  const p = env._aePoints[0];
+  assert.deepEqual(p.indexes, ['CM-FR']);
+  assert.equal(p.blobs[0], 'CM');
+  assert.equal(p.doubles.length, 18);
+  assert.equal(p.doubles[2], 140);
+  assert.ok(!JSON.stringify(p).includes('NE-DOIT-PAS'));
+
+  const bad = await worker.fetch(new Request('https://example.workers.dev/api/netplay-report', {
+    method: 'POST', body: JSON.stringify({ v: 1, frames: 0 }),
+  }), env);
+  assert.equal(bad.status, 400);
+  assert.equal(env._aePoints.length, 1);
 });

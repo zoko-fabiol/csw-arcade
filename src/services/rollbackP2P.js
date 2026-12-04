@@ -8,6 +8,7 @@ import {
   classifyIceRouting,
   getRelayDelayForCandidate,
 } from './netplayPathArbiter';
+import { NetplayTelemetry } from './netplayTelemetry';
 
 function buildIceServers() {
   const servers = [
@@ -170,6 +171,7 @@ export class RollbackP2PEngine {
 
     this.routingConfig = classifyIceRouting({ countryCodeA, countryCodeB, regionA, regionB });
     this.pathArbiter = new PathArbiter();
+    this.telemetry = new NetplayTelemetry({ countryCodeA, countryCodeB, isHost });
     this.onMatchEdgeSendBinary = null;
     this.isMatchEdgeOpenFn = null;
     this.getMatchEdgeBufferedFn = null;
@@ -254,6 +256,7 @@ export class RollbackP2PEngine {
   applyRegionalProfile(profile) {
     if (!profile || typeof profile !== 'object') return;
     this.regionalProfile = { ...this.regionalProfile, ...profile };
+    this.telemetry?.setCountries(profile.countryCode1, profile.countryCode2);
     this.routingConfig = classifyIceRouting({
       countryCodeA: profile.countryCode1 || '',
       countryCodeB: profile.countryCode2 || '',
@@ -364,6 +367,7 @@ export class RollbackP2PEngine {
       rawRttMs = iceRtt + Math.min(45, Number(this.stats.loopLagMs || 0));
     }
     const clamped = Math.max(1, Math.min(2500, Math.round(rawRttMs)));
+    this.telemetry?.addRtt(clamped);
     this.rttSamples.push(clamped);
     if (this.rttSamples.length > 7) this.rttSamples.shift();
     const sorted = [...this.rttSamples].sort((a, b) => a - b);
@@ -993,6 +997,7 @@ export class RollbackP2PEngine {
   }
 
   updateRollbackTelemetry(emuStats = {}) {
+    this.telemetry?.setEmuStats(emuStats);
     if (typeof emuStats.lastRollbackDistance === 'number') {
       this.stats.rollbackFrames = emuStats.lastRollbackDistance;
     }
@@ -1120,6 +1125,7 @@ export class RollbackP2PEngine {
       if (!delivered) this._sendOverVpsRelay(rawBuf);
     } else {
       this.pathArbiter.recordTx(chosen);
+      this.telemetry?.addTx(chosen);
     }
   }
 
@@ -1712,6 +1718,9 @@ export class RollbackP2PEngine {
   }
 
   destroy() {
+    if (!this.destroyed) {
+      try { this.telemetry?.flush(this.stats); } catch { /* jamais bloquant */ }
+    }
     this.destroyed = true;
     if (this._netHandoverTimer) clearTimeout(this._netHandoverTimer);
     if (this._netHandoverHandler && typeof window !== 'undefined') {

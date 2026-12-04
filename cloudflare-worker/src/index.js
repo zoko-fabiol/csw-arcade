@@ -3,12 +3,16 @@
  *  - POST /api.php?route=... & /api/voicebridge?route=... -> Traduction complète VoiceBridge (Durable Objects SQLite)
  *  - GET  /api/turn-credentials -> Identifiants éphémères Cloudflare Anycast TURN + STUN
  *  - GET  /ws/voice & /ws/netplay -> WebSocket Hibernation sur Durable Object (`SignalingHubDO`)
+ *  - GET  /ws/match/:matchId?pcc=XX -> Relais binaire du match, placé entre les deux joueurs (locationHint)
+ *  - POST /api/netplay-report -> Télémétrie anonyme de fin de match (Analytics Engine)
  *  - GET  /health -> Vérification d'état edge
  */
 
 import { handleTurnCredentialsRequest } from './turn.js';
 import { handleVoiceBridgeRequest, VoiceBridgeRoomDO } from './voicebridge.js';
 import { SignalingHubDO } from './signalingHub.js';
+import { locationHintForMatchRequest } from './matchPlacement.js';
+import { handleNetplayReport } from './netplayReport.js';
 
 export { VoiceBridgeRoomDO, SignalingHubDO };
 
@@ -33,7 +37,7 @@ export default {
 
     if (url.pathname === '/health') {
       return Response.json(
-        { ok: true, mode: 'cloudflare-worker-webrtc-p2p', edge: true },
+        { ok: true, mode: 'cloudflare-worker-webrtc-p2p', edge: true, matchRooms: true, relayFullSync: true, matchPlacement: true, netplayReport: true },
         { headers: cors }
       );
     }
@@ -67,8 +71,16 @@ export default {
       if (!matchId) {
         return Response.json({ error: 'Missing matchId.' }, { status: 400, headers: cors });
       }
-      const matchStub = env.SIGNALING_HUB.getByName(`match:${matchId}`);
+      // locationHint n'agit qu'à la CRÉATION de l'objet (premier joueur connecté) : on le calcule à partir des
+      // deux pays pour que la salle soit placée à mi-chemin, et non à côté de celui qui arrive en premier.
+      const id = env.SIGNALING_HUB.idFromName(`match:${matchId}`);
+      const locationHint = locationHintForMatchRequest(request, url);
+      const matchStub = locationHint ? env.SIGNALING_HUB.get(id, { locationHint }) : env.SIGNALING_HUB.get(id);
       return matchStub.fetch(request);
+    }
+
+    if (url.pathname === '/api/netplay-report') {
+      return handleNetplayReport(request, env, cors);
     }
 
     if (url.pathname === '/ws/voice' || url.pathname === '/ws/netplay') {
