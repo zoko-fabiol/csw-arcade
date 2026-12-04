@@ -267,7 +267,8 @@ export class RollbackP2PEngine {
       this.regionalProfile.minDelay || 0,
       Math.min(this.regionalProfile.maxDelay || 4, Number(this.regionalProfile.recommendedDelay ?? this.inputDelay))
     );
-    if (profile.sameCountry && target < this.inputDelay && this.currentFrame === 0) {
+    // Baisse autorisée avant Frame 0 dès que le délai vient d'un ping réellement mesuré (même pays OU international)
+    if ((profile.sameCountry || profile.rttMeasured) && target < this.inputDelay && this.currentFrame === 0) {
       this.setInputDelay(target);
     } else if (target > this.inputDelay && this.currentFrame === 0) {
       this.setInputDelay(target);

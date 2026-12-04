@@ -1,7 +1,7 @@
 /**
  * Sonde de Ping P2P Direct (façon Fightcade 2)
  * Établit un DataChannel WebRTC UDP temporaire DIRECTEMENT entre Joueur A et Joueur B
- * (STUN uniquement, zéro détour par le serveur VPS Europe), mesure 5 pings rapides,
+ * (STUN d'abord, repli Cloudflare TURN si NAT 4G symétrique, jamais le VPS Europe), mesure 5 pings rapides,
  * retient le p20 (filtre anti-pics bufferbloat) puis ferme proprement la connexion.
  */
 
@@ -12,6 +12,35 @@ const PROBE_STUN_SERVERS = [
   { urls: 'stun:stun.l.google.com:19302' },
   { urls: 'stun:2.24.63.111:3478' },
 ];
+
+// Repli 4G / CGNAT : les opérateurs mobiles (NAT symétrique) bloquent la perforation STUN directe,
+// la sonde ne mesurait alors AUCUN ping et le match partait avec 2 frames de délai par défaut.
+// On ajoute donc les serveurs Cloudflare Anycast TURN (jamais le coturn VPS, trop lointain) :
+// le direct garde la priorité (candidats relay retenus 1.3s), et sinon on mesure le vrai ping du chemin TURN
+// que le match utilisera réellement.
+const VPS_TURN_IP = '2.24.63.111';
+const TURN_FETCH_TIMEOUT_MS = 1500;
+
+export function pickProbeTurnServers(list) {
+  if (!Array.isArray(list)) return [];
+  return list.filter((e) => {
+    if (!e?.username || !e?.credential) return false;
+    const urls = Array.isArray(e.urls) ? e.urls : [e.urls];
+    return urls.some((u) => String(u).startsWith('turn')) && !urls.some((u) => String(u).includes(VPS_TURN_IP));
+  });
+}
+
+async function getProbeIceServers() {
+  try {
+    const dyn = await Promise.race([
+      fetchDynamicTurnServers(),
+      new Promise((r) => setTimeout(() => r([]), TURN_FETCH_TIMEOUT_MS)),
+    ]);
+    return [...PROBE_STUN_SERVERS, ...pickProbeTurnServers(dyn)];
+  } catch {
+    return PROBE_STUN_SERVERS;
+  }
+}
 
 const CACHE_TTL_MS = 45000;
 const PROBE_TIMEOUT_MS = 12000;
@@ -34,6 +63,8 @@ export class P2pLobbyProbe {
     this.activeProbes = new Map(); // peerUid -> { pc, dc, samples, timer, pingTimers, pendingCands, hasRemote }
     this.cache = new Map(); // peerUid -> { ms, measuredAt }
     this.lastAttemptAt = new Map(); // peerUid -> ts
+    this.pendingStarts = new Set(); // peerUid en cours de préparation (récupération TURN asynchrone)
+    this.earlyCands = new Map(); // peerUid -> candidats ICE reçus avant la création de la session
   }
 
   getCachedPing(peerUid) {
@@ -77,7 +108,7 @@ export class P2pLobbyProbe {
       if (String(myUid) < String(fromUid)) {
         const cached = this.cache.get(fromUid);
         const now = Date.now();
-        if (!this.activeProbes.has(fromUid) && (!cached || now - cached.measuredAt >= 15000)) {
+        if (!this.activeProbes.has(fromUid) && !this.pendingStarts.has(fromUid) && (!cached || now - cached.measuredAt >= 15000)) {
           if (this.activeProbes.size < MAX_CONCURRENT_PROBES) {
             this.lastAttemptAt.set(fromUid, now);
             this._startInitiator(fromUid);
@@ -89,13 +120,22 @@ export class P2pLobbyProbe {
 
     if (signalType === 'offer' && payload?.sdp) {
       this._cleanupProbe(fromUid);
+      this.earlyCands.delete(fromUid);
       if (this.activeProbes.size >= MAX_CONCURRENT_PROBES + 2) return;
       await this._startResponder(fromUid, payload);
       return;
     }
 
     const session = this.activeProbes.get(fromUid);
-    if (!session || !session.pc) return;
+    if (!session || !session.pc) {
+      // Session en cours de création (attente des identifiants TURN) : garder les candidats pour plus tard
+      if (signalType === 'ice' && payload && this.pendingStarts.has(fromUid)) {
+        const list = this.earlyCands.get(fromUid) || [];
+        if (list.length < 40) list.push(payload);
+        this.earlyCands.set(fromUid, list);
+      }
+      return;
+    }
 
     if (signalType === 'answer' && payload?.sdp && !session.hasRemote) {
       try {
@@ -120,8 +160,17 @@ export class P2pLobbyProbe {
   }
 
   async _startInitiator(peerUid) {
-    // Sonde lobby 100 % STUN-ONLY : mesure le vrai ping P2P Direct (sans jamais allouer TURN Europe)
-    const session = this._createSession(peerUid, true);
+    // Sonde lobby : P2P Direct prioritaire, repli Cloudflare TURN si NAT 4G symétrique (jamais le TURN VPS)
+    if (this.pendingStarts.has(peerUid)) return;
+    this.pendingStarts.add(peerUid);
+    let iceServers;
+    try {
+      iceServers = await getProbeIceServers();
+    } finally {
+      this.pendingStarts.delete(peerUid);
+    }
+    if (this.activeProbes.has(peerUid)) return;
+    const session = this._createSession(peerUid, true, iceServers);
     try {
       const dc = session.pc.createDataChannel('csw-ping', {
         ordered: false,
@@ -138,7 +187,15 @@ export class P2pLobbyProbe {
   }
 
   async _startResponder(peerUid, offer) {
-    const session = this._createSession(peerUid, false);
+    this.pendingStarts.add(peerUid);
+    let iceServers;
+    try {
+      iceServers = await getProbeIceServers();
+    } finally {
+      this.pendingStarts.delete(peerUid);
+    }
+    if (this.activeProbes.has(peerUid)) return;
+    const session = this._createSession(peerUid, false, iceServers);
     session.pc.ondatachannel = (e) => {
       this._attachDataChannel(peerUid, session, e.channel);
     };
@@ -154,9 +211,9 @@ export class P2pLobbyProbe {
     }
   }
 
-  _createSession(peerUid, isInitiator) {
+  _createSession(peerUid, isInitiator, iceServers = PROBE_STUN_SERVERS) {
     const pc = new RTCPeerConnection({
-      iceServers: PROBE_STUN_SERVERS,
+      iceServers,
       bundlePolicy: 'max-bundle',
     });
     const session = {
@@ -164,7 +221,7 @@ export class P2pLobbyProbe {
       dc: null,
       isInitiator,
       samples: [],
-      pendingCands: [],
+      pendingCands: this.earlyCands.get(peerUid) || [],
       hasRemote: false,
       isDirect: null,
       pingTimers: [],
@@ -194,6 +251,7 @@ export class P2pLobbyProbe {
         this._cleanupProbe(peerUid);
       }
     };
+    this.earlyCands.delete(peerUid);
     this.activeProbes.set(peerUid, session);
     return session;
   }

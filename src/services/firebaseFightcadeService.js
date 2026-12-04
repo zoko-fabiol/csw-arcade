@@ -125,7 +125,9 @@ class FirebaseFightcadeService {
       },
       onDirectPingMeasured: (peerUid, ms, meta = {}) => {
         const isDirect = Boolean(meta?.direct);
-        this.peerPings.set(peerUid, { ms, direct: isDirect, samples: [ms] });
+        // p2p: true = ping mesuré sur le vrai chemin WebRTC (direct OU Cloudflare TURN en 4G) :
+        // ne jamais l'écraser par le ping relayé via le serveur (A -> VPS -> B -> VPS -> A), bien plus élevé.
+        this.peerPings.set(peerUid, { ms, direct: isDirect, p2p: true, samples: [ms] });
         this._emitPeerPings();
       },
     });
@@ -334,7 +336,7 @@ class FirebaseFightcadeService {
     if (data.type === 'PEER_PONG' && data.fromUid && typeof data.ts === 'number') {
       const existing = this.peerPings.get(data.fromUid);
       // Ne jamais écraser une vraie mesure P2P directe par un ping relayé via l'Europe !
-      if (existing?.direct) return;
+      if (existing?.direct || existing?.p2p) return;
       const rtt = Math.max(1, Math.min(2000, Math.round(performance.now() - data.ts)));
       const samples = Array.isArray(existing?.samples) ? [...existing.samples, rtt] : [rtt];
       if (samples.length > 5) samples.shift();
@@ -1165,7 +1167,7 @@ class FirebaseFightcadeService {
 
       // 2. Secours léger via relais WS uniquement après 4.5s si le P2P direct n'a pas encore répondu
       const existing = this.peerPings.get(uid);
-      if (existing?.direct) continue;
+      if (existing?.direct || existing?.p2p) continue;
       const last = this.peerPingSentAt.get(uid) || 0;
       if (now - last < 9000) continue;
       this.peerPingSentAt.set(uid, now);

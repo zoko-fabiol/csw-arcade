@@ -57,7 +57,9 @@ export async function getIceServers(env, fetchImpl = fetch) {
   const vps = await buildVpsTurnEntry(env).catch(() => null);
   const servers = await getCloudflareIceServers(env, fetchImpl);
   if (!vps) return servers;
-  return [...servers.filter((e) => !isTurnEntry(e)), vps, ...servers.filter(isTurnEntry)];
+  // Ordre = priorité ICE locale (Chromium) : Cloudflare Anycast TURN (PoP le plus proche, ~94 ms mesurés)
+  // AVANT le coturn VPS unique (~202 ms). Le VPS reste un dernier recours si Cloudflare est injoignable.
+  return [...servers.filter((e) => !isTurnEntry(e)), ...servers.filter(isTurnEntry), vps];
 }
 
 async function getCloudflareIceServers(env, fetchImpl = fetch) {

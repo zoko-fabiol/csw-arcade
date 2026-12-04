@@ -2806,6 +2806,15 @@ export function setupNetplayHub(server) {
       recommendedDelay = 4;
     }
 
+    // Ping P2P réellement mesuré : le délai suit UNIQUEMENT le ping (courbe Fightcade 2), sans plancher
+    // imposé par le continent (ex. Maroc <-> Espagne à 40 ms = 1 frame, plus 2). Le continent ne sert
+    // plus que d'estimation quand aucun ping n'est encore connu, et ne bloque jamais une baisse ensuite.
+    const rttMeasured = Number.isFinite(rttMs) && rttMs > 0;
+    if (rttMeasured && !isLan) {
+      recommendedDelay = rttMs <= 28 ? 0 : rttMs <= 65 ? 1 : rttMs <= 115 ? 2 : rttMs <= 170 ? 3 : 4;
+    }
+    minDelay = 0;
+
     return {
       c1,
       c2,
@@ -2818,6 +2827,7 @@ export function setupNetplayHub(server) {
       minDelay,
       maxDelay: 4,
       recommendedDelay,
+      rttMeasured,
       jitterMarginMs,
       ewmaAlpha,
     };

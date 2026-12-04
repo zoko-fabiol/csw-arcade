@@ -325,6 +325,25 @@ test('Worker entrypoint /health & /api/voicebridge', async () => {
   assert.ok(vpsEntry.urls.some((u) => u.includes('transport=tcp')));
 });
 
+test('/api/turn-credentials place Cloudflare TURN avant le coturn VPS', async () => {
+  resetTurnCacheForTest();
+  const fakeFetch = async () => ({
+    ok: true,
+    json: async () => ({
+      iceServers: [{ urls: ['turn:turn.cloudflare.com:3478?transport=udp'], username: 'u', credential: 'c' }],
+    }),
+  });
+  const { getIceServers } = await import('../src/turn.js');
+  const list = await getIceServers(
+    { VPS_TURN_SECRET: 's', CLOUDFLARE_TURN_KEY_ID: 'k', CLOUDFLARE_TURN_API_TOKEN: 't' },
+    fakeFetch
+  );
+  const turnUrls = list.filter((e) => [].concat(e.urls).some((u) => String(u).startsWith('turn')));
+  assert.ok(String([].concat(turnUrls[0].urls)[0]).includes('cloudflare'));
+  assert.ok(String([].concat(turnUrls[turnUrls.length - 1].urls)[0]).includes('2.24.63.111'));
+  resetTurnCacheForTest();
+});
+
 test('SignalingHubDO : /ws/match/:matchId relaye les trames binaires brutes 0x5A sans JSON', async () => {
   const matchHub = new SignalingHubDO(createFakeDoCtx(), {});
   const makeMatchWs = () => {
