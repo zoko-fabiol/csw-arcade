@@ -1086,6 +1086,9 @@
         this.accumulatorMs = 0;
         this.lastTickMs = 0;
         this.avgDtMs = 16.67;
+        this.loopVsync = null; // true = boucle sur rAF (VSync), false = sans frein (onglet masqué), null = pas encore réglée
+        this.loopTimingTimer = null;
+        this.visibilityHooked = false;
         this.frameTimeAccumMs = 0;
         this.frameTimeSamples = 0;
         this.throttleCounter = 0;
@@ -1151,6 +1154,40 @@
         return Boolean(asy && (asy.state !== 0 || asy.currData));
       }
 
+      // Cadence de la boucle Emscripten pendant le match. Onglet visible : VSync = requestAnimationFrame, 1 frame par
+      // rafraîchissement d'écran sur un écran 60 Hz. setVSync(0) passe en SETIMMEDIATE : la boucle était rappelée
+      // ~30 000 fois/s (un cœur CPU à 100 % tout le match sur téléphone) et les frames tombaient hors VSync (doublées
+      // ou sautées). Onglet masqué : rAF s'arrête, donc boucle sans frein (cadencée par l'accumulateur) pour que le
+      // match continue en arrière-plan comme avant.
+      applyLoopTiming(force = false) {
+        const wantVsync = !document.hidden;
+        if (this.loopVsync === wantVsync && !force) return;
+        // Jamais d'appel WASM pendant un sommeil Asyncify : réessayer juste après
+        if (this.isWasmAsyncifyBusy()) {
+          this.scheduleLoopTiming();
+          return;
+        }
+        try {
+          this.gm = this.gm || window.EJS_emulator?.gameManager;
+          if (!this.gm?.functions?.setVSync) return;
+          this.gm.functions.setVSync(wantVsync ? 1 : 0);
+          this.loopVsync = wantVsync;
+          // Repartir d'un rythme neutre : la détection « écran 60 Hz » se recale sur les vrais intervalles
+          this.avgDtMs = wantVsync ? 16.67 : 4;
+          this.accumulatorMs = 0;
+          this.lastTickMs = performance.now();
+        } catch {}
+      }
+
+      // Appelé hors de la boucle (changement de visibilité) : appliquer dès que l'émulateur n'est plus en sommeil
+      scheduleLoopTiming() {
+        if (this.loopTimingTimer) return;
+        this.loopTimingTimer = setTimeout(() => {
+          this.loopTimingTimer = null;
+          if (this.isRunning && !this.matchAborted && isNetplaySession) this.applyLoopTiming();
+        }, 4);
+      }
+
       setSyncWaitMute(muteWait) {
         this.syncMuted = Boolean(muteWait);
         const ejs = window.EJS_emulator;
@@ -1167,6 +1204,41 @@
         } catch {}
       }
 
+      // Quand la file OpenAL se vide (gel réseau, frame retenue, téléphone lent), Emscripten met la source à l'arrêt.
+      // Au tampon suivant, RetroArch relance la lecture (alSourcePlay) et Emscripten remet alors à jouer TOUTE la file,
+      // y compris les tampons déjà joués que RetroArch n'a pas encore récupérés : écho, file pleine, RetroArch s'endort
+      // (Asyncify) ; en plein rollback, la resimulation est coupée = désync (mesuré au banc 2 joueurs, coupures 4G de
+      // 300 ms). Pendant un match, la relance ne joue que les tampons arrivés depuis l'arrêt, à l'heure courante.
+      installAudioUnderrunGuard() {
+        this.module = this.module || getWasmModule();
+        const AL = this.module?.AL;
+        if (!AL || AL.__cswUnderrunGuard || typeof AL.setSourceState !== 'function' || typeof AL.stopSourceAudio !== 'function' ||
+            typeof AL.scheduleSourceAudio !== 'function') return;
+        const origSetState = AL.setSourceState;
+        const realBuffers = (src) => {
+          let n = 0;
+          for (const b of src.bufQueue || []) if (b && b.id !== 0) n += 1;
+          return n;
+        };
+        AL.setSourceState = function (src, state) {
+          if (!src || !(isNetplaySession || window.__cswSyncTestActive)) return origSetState.call(this, src, state);
+          if (state === 0x1012 && src.state === 0x1014) {
+            AL.stopSourceAudio(src);
+            src.state = 0x1012;
+            src.bufsProcessed = Math.min(src.bufsProcessed, realBuffers(src));
+            src.bufOffset = 0;
+            src.bufStartTime = Number.NEGATIVE_INFINITY;
+            AL.scheduleSourceAudio(src);
+            return undefined;
+          }
+          const ret = origSetState.call(this, src, state);
+          // À l'arrêt, la sentinelle d'une file vide (tampon 0) ne compte pas comme un tampon joué
+          if (state === 0x1014 && src.state === 0x1014) src.bufsProcessed = realBuffers(src);
+          return ret;
+        };
+        AL.__cswUnderrunGuard = true;
+      }
+
       // Rollback silencieux (comme GGPO / FightCade) : le son des frames re-simulées n'est jamais joué.
       // Sans ça, chaque frame rejouée ajoute ~17 ms dans la petite file OpenAL (~60 ms) : RetroArch attend une place
       // (sommeil Asyncify) en plein rollback, la resimulation s'arrête à mi-chemin et l'émulateur reste en retard
@@ -1178,13 +1250,13 @@
         const AL = this.module?.AL;
         const ctx = AL?.currentCtx;
         if (!ctx || !ctx.sources) return null;
-        const AL_PLAYING = 0x1012;
+        this.installAudioUnderrunGuard();
         let totalBufs = 0;
         for (const id in AL.buffers) if (Number(id) !== 0) totalBufs += 1;
         const patched = [];
         for (const src of Object.values(ctx.sources)) {
           const q = src?.bufQueue;
-          if (!Array.isArray(q) || src.state !== AL_PLAYING || Object.prototype.hasOwnProperty.call(q, 'push')) continue;
+          if (!Array.isArray(q) || Object.prototype.hasOwnProperty.call(q, 'push')) continue;
           try { AL.updateSourceTime?.(src); } catch {}
           // File pleine (aucun tampon libre pour RetroArch) : sacrifier le plus récent (~6 ms de son),
           // sinon RetroArch s'endort avant même d'avoir pu mettre en file le son de la première frame rejouée.
@@ -1205,15 +1277,21 @@
               src.bufsProcessed += 1;
             }
           }
+          // Écarté quel que soit l'état de la source (en lecture ou arrêtée par une fin de file)
           q.push = function (...bufs) {
             for (const b of bufs) {
-              if (b && b.id !== 0 && src.state === AL_PLAYING) {
+              if (b && b.id !== 0) {
                 Array.prototype.unshift.call(q, b);
                 src.bufsProcessed += 1;
               } else {
                 Array.prototype.push.call(q, b);
               }
             }
+            // Invariant : jamais plus de tampons « joués » que de vrais tampons en file (la sentinelle 0 d'une file
+            // vide peut avoir été comptée), sinon RetroArch retirerait un tampon inexistant
+            let real = 0;
+            for (const x of q) if (x && x.id !== 0) real += 1;
+            if (src.bufsProcessed > real) src.bufsProcessed = real;
             return q.length;
           };
           patched.push(q);
@@ -2275,7 +2353,8 @@
               const sSlot = rf & this.SNAP_RING_MASK;
               const needsSnapshot =
                 rf > this.contiguousConfirmedRemoteFrame ||
-                rf === this.currentFrame - 1;
+                rf === this.currentFrame - 1 ||
+                rf % 60 === 0;
               if (needsSnapshot && (!this.heavySnapshotThrottle || (rf & 1) === 0 || rf === this.currentFrame - 1)) {
                 this.captureSnapshot(rf);
               } else {
@@ -2307,12 +2386,11 @@
             }
 
             // Calculer le checksum APRÈS exécution de la frame rf (toujours sur l'état post-frame exact !)
+            // Jamais de somme périmée (calculée avant correction) : sans snapshot, la somme de rf est invalidée.
             if (rf > 0 && rf % 60 === 0) {
               const csum = this.computeRamChecksum(rf);
-              if (csum) {
-                this.localChecksums[rIdx] = csum;
-                this.localChecksumFrames[rIdx] = rf;
-              }
+              this.localChecksums[rIdx] = csum;
+              this.localChecksumFrames[rIdx] = csum ? rf : -1;
             }
           }
         } finally {
@@ -2507,8 +2585,10 @@
         }
 
         // 5. ZERO-WORK SNAPSHOT 100 % SÛR : ne sauter la snapshot QUE si toutes les frames <= frame sont contiguëment confirmées !
+        // Exception : les frames de somme de contrôle (toutes les 60) gardent toujours leur snapshot, la somme en dépend.
         const isContiguouslyConfirmed = frame <= this.contiguousConfirmedRemoteFrame;
-        const needsSnap = !isContiguouslyConfirmed || this.spectatorsCount > 0;
+        const isChecksumFrame = frame > 0 && frame % 60 === 0;
+        const needsSnap = !isContiguouslyConfirmed || this.spectatorsCount > 0 || isChecksumFrame;
         if (needsSnap && !this.isWasmAsyncifyBusy()) {
           this.captureSnapshot(frame);
         }
@@ -2525,12 +2605,10 @@
 
         // 6. Checksum RAM 68000 (0xCB) toutes les 60 frames (1.0s) :
         // Calculé APRÈS la frame, et envoyé par l'Hôte UNIQUEMENT une fois la frame 100 % confirmée post-rollback (0 faux desync !)
-        if (frame > 0 && frame % 60 === 0) {
+        if (isChecksumFrame) {
           const csum = this.computeRamChecksum(frame);
-          if (csum) {
-            this.localChecksums[rIdx] = csum;
-            this.localChecksumFrames[rIdx] = frame;
-          }
+          this.localChecksums[rIdx] = csum;
+          this.localChecksumFrames[rIdx] = csum ? frame : -1;
         }
         if (netplayPlayerIndex === 0) {
           const nextDue = Math.floor((this.lastSentChecksumFrame || 0) / 60 + 1) * 60;
@@ -2539,6 +2617,10 @@
             if (this.localChecksumFrames[cIdx] === nextDue && this.localChecksums[cIdx]) {
               this.lastSentChecksumFrame = nextDue;
               this.sendChecksumPacket(nextDue, this.localChecksums[cIdx]);
+            } else if (this.currentFrame - nextDue > 30) {
+              // Somme jamais calculée (émulateur occupé à cette frame) : passer à la suivante au lieu de ne plus
+              // jamais rien envoyer du match (avant : une seule somme manquée coupait toute détection de désync).
+              this.lastSentChecksumFrame = nextDue;
             }
           }
         } else {
@@ -2833,9 +2915,11 @@
           try {
             this.gm?.setKeyboardEnabled?.(false);
             this.gm?.functions?.setKeyboardEnabled?.(0);
-            this.gm?.functions?.setVSync?.(0);
             this.gm?.functions?.setFastForwardRatio?.(0);
           } catch {}
+          // Réappliquer (forcé) : EmulatorJS a pu remettre sa propre VSync pendant le démarrage
+          this.applyLoopTiming(true);
+          this.installAudioUnderrunGuard();
 
           notifyParent('NETPLAY_EMU_READY', { isHost: netplayPlayerIndex === 0, isSpectator: netplayPlayerIndex === 2 });
           if (netplayPlayerIndex === 2) {
@@ -2996,7 +3080,8 @@
         if (dt > 2 && dt < 40) {
           this.avgDtMs = this.avgDtMs * 0.9 + dt * 0.1;
         }
-        const isNative60Hz = this.avgDtMs >= 14.5 && this.avgDtMs <= 18.5;
+        // Uniquement en VSync (rAF) : en boucle sans frein (onglet masqué), c'est toujours l'accumulateur qui cadence
+        const isNative60Hz = this.loopVsync !== false && this.avgDtMs >= 14.5 && this.avgDtMs <= 18.5;
         if (isNative60Hz) {
           // Sur écran 60 Hz natif : exactement 1 frame par tick rAF (ne jamais sauter un tick à 14.8 ms !)
           this.accumulatorMs = 0;
@@ -3154,6 +3239,11 @@
           clearInterval(this.keepaliveTimer);
           this.keepaliveTimer = null;
         }
+        if (this.loopTimingTimer) {
+          clearTimeout(this.loopTimingTimer);
+          this.loopTimingTimer = null;
+        }
+        this.loopVsync = null;
         this.setNetWaitOverlay(false);
         if (cswRamTelemetry.timer) {
           clearInterval(cswRamTelemetry.timer);
@@ -3192,6 +3282,12 @@
           this.gm?.setKeyboardEnabled?.(false);
           this.gm?.functions?.setKeyboardEnabled?.(0);
         } catch {}
+        if (!this.visibilityHooked) {
+          this.visibilityHooked = true;
+          document.addEventListener('visibilitychange', () => {
+            if (this.isRunning && !this.matchAborted && isNetplaySession) this.scheduleLoopTiming();
+          });
+        }
 
         const attachHook = () => {
           this.gm = this.gm || window.EJS_emulator?.gameManager;
@@ -3199,9 +3295,9 @@
           try {
             this.gm?.setKeyboardEnabled?.(false);
             this.gm?.functions?.setKeyboardEnabled?.(0);
-            this.gm?.functions?.setVSync?.(0);
             this.gm?.functions?.setFastForwardRatio?.(0);
           } catch {}
+          this.applyLoopTiming(true);
 
           // 1. Cœur moderne Emscripten 3.1+ (fbneo_libretro.js) où MainLoop est exposé par l'intercepteur Blob
           const mainLoopObj = this.module?.MainLoop;
