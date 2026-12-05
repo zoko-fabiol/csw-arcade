@@ -105,6 +105,8 @@ export class NetplayTelemetry {
       stallMs: Math.round(Number(emu.stallMs || 0)),
       desyncRequests: Number(emu.desyncRequests || 0),
       avgFrameMs: Math.round(Number(emu.avgFrameMs || 0) * 10) / 10,
+      rollbackAborted: Number(emu.rollbackAborted || 0),
+      checksumMismatches: Number(emu.checksumMismatches || 0),
     };
   }
 

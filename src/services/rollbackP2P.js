@@ -1071,6 +1071,8 @@ export class RollbackP2PEngine {
       tsWait: Number(emuStats.timeSyncWaitFrames || 0),
       stallMs: Math.round(Number(emuStats.stallMs || 0)),
       netCuts: Number(emuStats.netInterruptions || 0),
+      rbCut: Number(emuStats.rollbackAborted || 0),
+      csBad: Number(emuStats.checksumMismatches || 0),
       rtt: Object.fromEntries(
         Object.entries(this.pathArbiter?.paths || {}).map(([k, p]) => [k, p.open ? (p.rttMs ?? '?') : 'x'])
       ),

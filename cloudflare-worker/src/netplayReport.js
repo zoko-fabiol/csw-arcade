@@ -6,9 +6,9 @@
  * Correspondance Analytics Engine (pour les requêtes SQL) :
  *   index1  = paire de pays triée (ex. "CM-FR")
  *   blob1..8   = ccA, ccB, netType, routingMode, p2pState, mainPath, role, colo (datacenter Cloudflare)
- *   double1..18 = durationS, frames, rttAvg, rttP95, rttMax, jitter, inputDelay, rollbacks, mispredictions,
+ *   double1..20 = durationS, frames, rttAvg, rttP95, rttMax, jitter, inputDelay, rollbacks, mispredictions,
  *                 lossPct, extFramesRecovered, holeFillFrames, stallMs, desyncRequests, avgFrameMs,
- *                 pathShareDc, pathShareCf, pathShareVps
+ *                 pathShareDc, pathShareCf, pathShareVps, rollbackAborted, checksumMismatches
  */
 
 const MAX_BODY_BYTES = 4096;
@@ -33,6 +33,9 @@ const NUMBER_FIELDS = [
   ['pathShareDc', 0, 100],
   ['pathShareCf', 0, 100],
   ['pathShareVps', 0, 100],
+  // Rollbacks dont la resimulation a été coupée (émulateur occupé) et sommes de contrôle hôte ≠ invité
+  ['rollbackAborted', 0, 10_000_000],
+  ['checksumMismatches', 0, 100_000],
 ];
 
 function cleanString(v, max = 24) {

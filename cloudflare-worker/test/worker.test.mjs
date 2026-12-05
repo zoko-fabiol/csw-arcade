@@ -453,7 +453,8 @@ test('Worker : /api/netplay-report valide, nettoie et écrit dans Analytics Engi
     routingMode: 'cross_country', p2pState: 'turn-udp', mainPath: 'dc', rttAvg: 140, rttP95: 200,
     rttMax: 410, jitter: 18, inputDelay: 3, rollbacks: 900, mispredictions: 1200, lossPct: 2.5,
     extFramesRecovered: 40, holeFillFrames: 0, stallMs: 300, desyncRequests: 0, avgFrameMs: 4.2,
-    pathShareDc: 100, pathShareCf: 0, pathShareVps: 0, uid: 'NE-DOIT-PAS-ETRE-STOCKE',
+    pathShareDc: 100, pathShareCf: 0, pathShareVps: 0, rollbackAborted: 2, checksumMismatches: 1,
+    uid: 'NE-DOIT-PAS-ETRE-STOCKE',
   };
   const res = await worker.fetch(new Request('https://example.workers.dev/api/netplay-report', {
     method: 'POST', headers: { 'Content-Type': 'text/plain' }, body: JSON.stringify(report),
@@ -463,8 +464,10 @@ test('Worker : /api/netplay-report valide, nettoie et écrit dans Analytics Engi
   const p = env._aePoints[0];
   assert.deepEqual(p.indexes, ['CM-FR']);
   assert.equal(p.blobs[0], 'CM');
-  assert.equal(p.doubles.length, 18);
+  assert.equal(p.doubles.length, 20);
   assert.equal(p.doubles[2], 140);
+  assert.equal(p.doubles[18], 2);
+  assert.equal(p.doubles[19], 1);
   assert.ok(!JSON.stringify(p).includes('NE-DOIT-PAS'));
 
   const bad = await worker.fetch(new Request('https://example.workers.dev/api/netplay-report', {

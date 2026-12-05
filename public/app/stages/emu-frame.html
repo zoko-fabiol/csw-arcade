@@ -657,7 +657,8 @@
 
     function writeCreditsToRam(coinsCount) {
       // En Netplay GGPO déterministe, ne jamais modifier la RAM 68000 localement avec le solde individuel du joueur
-      if (isNetplaySession) return false;
+      // (ni pendant un SyncTest : une écriture hors de la boucle de jeu fausserait la vérification)
+      if (isNetplaySession || window.__cswSyncTestActive) return false;
       const c = Math.max(0, Math.min(99, Math.floor(Number(coinsCount) || 0)));
       const heap = getWasmHeap();
       if (!heap || !liveCreditAddrs.length) return false;
@@ -784,7 +785,7 @@
 
     function simulateEmuInput(player, buttonId, isPressed) {
       const gm = window.EJS_emulator?.gameManager;
-      if (!gm) return false;
+      if (!gm || window.__cswSyncTestActive) return false;
       const isAxis = buttonId >= 16 && buttonId <= 23;
       const val = isPressed ? (isAxis ? 32767 : 1) : 0;
       const fn = gm.functions?.simulateInput || gm.simulateInput;
@@ -1112,6 +1113,12 @@
           desyncRequests: 0,
           timeSyncWaitFrames: 0,
           netInterruptions: 0,
+          // Rollbacks dont la resimulation a dû s'arrêter avant la frame courante (émulateur occupé) = désync certaine
+          rollbackAborted: 0,
+          // Sommes de contrôle hôte ≠ invité, et fenêtre de la première divergence du match [dernière OK, première KO]
+          checksumMismatches: 0,
+          lastSyncOkFrame: -1,
+          firstDesyncFrame: -1,
         };
 
         this.gm = null;
@@ -1158,6 +1165,67 @@
             ejs.setVolume?.(desired.muted ? 0 : desired.vol);
           }
         } catch {}
+      }
+
+      // Rollback silencieux (comme GGPO / FightCade) : le son des frames re-simulées n'est jamais joué.
+      // Sans ça, chaque frame rejouée ajoute ~17 ms dans la petite file OpenAL (~60 ms) : RetroArch attend une place
+      // (sommeil Asyncify) en plein rollback, la resimulation s'arrête à mi-chemin et l'émulateur reste en retard
+      // sur le moteur = désync. Mesuré sur le vrai cœur FBNeo : rollbacks de 7 frames coupés quasi systématiquement.
+      // Ici, chaque tampon mis en file pendant la resimulation est rangé en tête comme « déjà joué » :
+      // jamais entendu, et RetroArch le récupère aussitôt (AL_BUFFERS_PROCESSED).
+      beginSilentResim() {
+        this.module = this.module || getWasmModule();
+        const AL = this.module?.AL;
+        const ctx = AL?.currentCtx;
+        if (!ctx || !ctx.sources) return null;
+        const AL_PLAYING = 0x1012;
+        let totalBufs = 0;
+        for (const id in AL.buffers) if (Number(id) !== 0) totalBufs += 1;
+        const patched = [];
+        for (const src of Object.values(ctx.sources)) {
+          const q = src?.bufQueue;
+          if (!Array.isArray(q) || src.state !== AL_PLAYING || Object.prototype.hasOwnProperty.call(q, 'push')) continue;
+          try { AL.updateSourceTime?.(src); } catch {}
+          // File pleine (aucun tampon libre pour RetroArch) : sacrifier le plus récent (~6 ms de son),
+          // sinon RetroArch s'endort avant même d'avoir pu mettre en file le son de la première frame rejouée.
+          let queued = 0;
+          for (const b of q) if (b && b.id !== 0) queued += 1;
+          if (totalBufs > 0 && totalBufs - queued + src.bufsProcessed <= 0 && q.length > src.bufsProcessed) {
+            const tail = q[q.length - 1];
+            if (tail && tail.id !== 0) {
+              let scheduled = src.bufsProcessed;
+              for (const a of src.audioQueue || []) scheduled += (a._skipCount || 0) + 1;
+              if (scheduled >= q.length && src.audioQueue?.length) {
+                const node = src.audioQueue.pop();
+                try { node.stop(); } catch {}
+                try { node.disconnect(); } catch {}
+              }
+              q.pop();
+              Array.prototype.unshift.call(q, tail);
+              src.bufsProcessed += 1;
+            }
+          }
+          q.push = function (...bufs) {
+            for (const b of bufs) {
+              if (b && b.id !== 0 && src.state === AL_PLAYING) {
+                Array.prototype.unshift.call(q, b);
+                src.bufsProcessed += 1;
+              } else {
+                Array.prototype.push.call(q, b);
+              }
+            }
+            return q.length;
+          };
+          patched.push(q);
+        }
+        return patched;
+      }
+
+      endSilentResim(patched) {
+        if (!patched) return;
+        for (const q of patched) {
+          try { delete q.push; } catch {}
+        }
       }
 
       queueRemoteSyncState(bytes, syncFrame = 0, syncGen = 0) {
@@ -1791,6 +1859,16 @@
               this.pendingHostChecksums.delete(f);
               if (localHash && hostHash && localHash !== hostHash) {
                 this.desyncStreak += 1;
+                this.stats.checksumMismatches += 1;
+                if (this.stats.firstDesyncFrame < 0) {
+                  // Première divergence du match : elle a eu lieu entre la dernière somme identique et celle-ci
+                  this.stats.firstDesyncFrame = f;
+                  console.warn(
+                    `[CSW GGPO] Première divergence entre les frames ${this.stats.lastSyncOkFrame} et ${f} ` +
+                      `(local ${localHash.toString(16)} ≠ hôte ${hostHash.toString(16)}) · délai ${this.INPUT_DELAY}f · ` +
+                      `rollbacks ${this.stats.totalRollbacks} (dernier ${this.stats.lastRollbackDistance}f, interrompus ${this.stats.rollbackAborted})`
+                  );
+                }
                 // Auto-guérison sur 3 checksums consécutifs divergents (évite les faux resyncs qui saturent la 4G)
                 if (this.desyncStreak >= 3) {
                   this.desyncStreak = 0;
@@ -1799,6 +1877,7 @@
               } else {
                 this.desyncStreak = 0;
                 this.stats.syncStatus = '100%';
+                if (localHash && hostHash) this.stats.lastSyncOkFrame = f;
               }
             }
           }
@@ -2173,9 +2252,8 @@
         const dist = this.currentFrame - rollbackFrame;
         if (dist <= 0 || dist > this.MAX_ROLLBACK) return;
 
-        const prevSyncMute = this.syncMuted;
-        const shouldMuteRollback = dist >= 4;
-        if (shouldMuteRollback) this.setSyncWaitMute(true);
+        const silent = this.beginSilentResim();
+        let abortedAt = -1;
         try {
           const startFrame = this.restoreSnapshot(rollbackFrame);
           if (startFrame < 0) {
@@ -2187,7 +2265,10 @@
           this.stats.lastRollbackDistance = this.currentFrame - startFrame;
 
           for (let rf = startFrame; rf < this.currentFrame; rf++) {
-            if (this.isWasmAsyncifyBusy()) break;
+            if (this.isWasmAsyncifyBusy()) {
+              abortedAt = rf;
+              break;
+            }
             const rIdx = rf & this.BUFFER_MASK;
             // Ne recapturer la snapshot pendant un rollback que pour les frames non confirmées contiguëment : -60% CPU et 100 % sûr !
             if (rf > startFrame) {
@@ -2235,8 +2316,132 @@
             }
           }
         } finally {
-          if (shouldMuteRollback) this.setSyncWaitMute(prevSyncMute);
+          this.endSilentResim(silent);
         }
+        if (abortedAt >= 0) {
+          // L'émulateur n'a pas atteint la frame courante : son état est faux, seule une resync le répare
+          this.stats.rollbackAborted += 1;
+          console.warn(`[CSW GGPO] Rollback interrompu à la frame ${abortedAt}/${this.currentFrame} (émulateur occupé)`);
+          if (isNetplaySession && netplayPlayerIndex === 1) this.requestDesyncRecovery(abortedAt);
+        }
+      }
+
+      // Mode SyncTest (façon GGPO SyncTestBackend), hors match uniquement. Le jeu avance avec des entrées pseudo-aléatoires ;
+      // toutes les `every` frames, executeRollback rejoue les `depth` dernières frames avec les MÊMES entrées.
+      // L'état de jeu doit rester identique octet pour octet, sinon la première divergence est journalisée.
+      // On ignore l'en-tête (4 Ko) et la fin (16 Ko) de l'état FBNeo : état interne de la puce son, qui varie
+      // sans effet sur le jeu (la somme de contrôle réseau les ignore aussi).
+      // Console : await __cswGgpoEngine.runSyncTest({ frames: 900, depth: 7, every: 9 })
+      runSyncTest({ frames = 900, depth = 7, every = 9, headBytes = 4096, tailBytes = 16384 } = {}) {
+        return new Promise((resolve, reject) => {
+          if (this.isRunning) return reject(new Error('SyncTest impossible pendant un match'));
+          if (this.syncTestActive) return reject(new Error('SyncTest déjà en cours'));
+          this.gm = window.EJS_emulator?.gameManager;
+          this.module = getWasmModule();
+          const ml = this.module?.MainLoop;
+          if (!this.gm || !ml || typeof ml.runIter !== 'function' || !ml.func) return reject(new Error('Émulateur non démarré'));
+          if (!this._rbApiChecked) this.initDirectRollbackApi();
+          if (!this._serFn || this._rbPayloadLen <= headBytes + tailBytes) {
+            return reject(new Error('retro_serialize direct indisponible pour ce cœur'));
+          }
+          depth = Math.max(1, Math.min(this.MAX_ROLLBACK, Math.floor(depth) || 1));
+          every = Math.max(1, Math.floor(every) || 1);
+          const savedRunIter = ml.runIter;
+          const savedMainLoopFunc = this.originalMainLoopFunc;
+          const runFrame = () => savedRunIter.call(ml, ml.func);
+          const grab = () => {
+            this._serFn(this._rbPtr, this._rbPayloadLen);
+            return this.module.HEAPU8.slice(this._rbPtr + headBytes, this._rbPtr + this._rbPayloadLen - tailBytes);
+          };
+          const maskFor = (fr, p) => {
+            let h = Math.imul((Math.floor(fr / 4) + p * 7919) ^ 0x9e3779b9, 0x85ebca6b) >>> 0;
+            h ^= h >>> 13;
+            return h & 0x0ff3; // directions + boutons, jamais COIN / START (menus)
+          };
+          const rep = { frames, depth, every, checks: 0, ok: 0, mismatches: 0, aborted: 0, firstDivergence: null };
+          const abortedBefore = this.stats.rollbackAborted;
+          let lastCheck = -1;
+          let pending = null;
+          const compare = (pc) => {
+            const after = grab();
+            rep.checks += 1;
+            const ranges = [];
+            let count = 0;
+            for (let i = 0; i < after.length; i++) {
+              if (after[i] === pc.before[i]) continue;
+              count += 1;
+              const off = i + headBytes;
+              const last = ranges[ranges.length - 1];
+              if (last && off - last[1] <= 64) last[1] = off;
+              else if (ranges.length < 8) ranges.push([off, off]);
+            }
+            if (!count) {
+              rep.ok += 1;
+              return;
+            }
+            rep.mismatches += 1;
+            if (!rep.firstDivergence) {
+              rep.firstDivergence = { frame: pc.frame, rolledBackFrom: pc.frame - depth, bytes: count, ranges: ranges.map((r) => `${r[0]}-${r[1]}`) };
+              console.warn('[CSW SyncTest] Première divergence', rep.firstDivergence);
+            }
+          };
+          const finish = (err) => {
+            ml.runIter = savedRunIter;
+            this.originalMainLoopFunc = savedMainLoopFunc;
+            this.syncTestActive = false;
+            window.__cswSyncTestActive = false;
+            try { this.resetAtFrame(0, this.syncGen); } catch {}
+            rep.aborted = this.stats.rollbackAborted - abortedBefore;
+            rep.verdict = rep.mismatches === 0 && rep.aborted === 0 && rep.checks > 0 ? 'OK' : 'ÉCHEC';
+            console.log(`[CSW SyncTest] ${rep.verdict} : ${rep.ok}/${rep.checks} rollbacks identiques, ${rep.aborted} interrompus`);
+            if (err) reject(err);
+            else resolve(rep);
+          };
+          this.syncTestActive = true;
+          window.__cswSyncTestActive = true;
+          this.originalMainLoopFunc = runFrame;
+          this.resetAtFrame(0, this.syncGen);
+          this.contiguousConfirmedRemoteFrame = -1; // snapshot à chaque frame, comme une frame prédite
+          ml.runIter = (func) => {
+            try {
+              if (!ml.func && func) ml.func = func;
+              if (this.isWasmAsyncifyBusy()) return;
+              if (pending) {
+                compare(pending);
+                pending = null;
+              }
+              const cf = this.currentFrame;
+              if (cf >= frames) {
+                finish();
+                return;
+              }
+              if (cf > depth && cf % every === 0 && lastCheck !== cf) {
+                lastCheck = cf;
+                pending = { before: grab(), frame: cf };
+                this.executeRollback(cf - depth);
+                if (this.isWasmAsyncifyBusy()) return; // dernière frame rejouée en cours : comparer au tick suivant
+                compare(pending);
+                pending = null;
+              }
+              const idx = cf & this.BUFFER_MASK;
+              const m0 = maskFor(cf, 0);
+              const m1 = maskFor(cf, 1);
+              this.localInputs[idx] = m0;
+              this.localFrameNums[idx] = cf;
+              this.remoteInputs[idx] = m1;
+              this.remoteConfirmed[idx] = 1;
+              this.remoteFrameNums[idx] = cf;
+              this.captureSnapshot(cf);
+              this.applyInputs(0, netplayPlayerIndex === 0 ? m0 : m1);
+              this.applyInputs(1, netplayPlayerIndex === 0 ? m1 : m0);
+              this.forceApplyAllInputs = false;
+              runFrame();
+              this.currentFrame = cf + 1;
+            } catch (e) {
+              finish(e);
+            }
+          };
+        });
       }
 
       stepOneFrame() {
