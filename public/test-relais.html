@@ -1,0 +1,197 @@
+<!DOCTYPE html>
+<html lang="fr">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="robots" content="noindex">
+<title>CSW-Arcade · Test des relais</title>
+<style>
+  :root { color-scheme: dark; }
+  body { margin: 0; font: 15px/1.45 system-ui, -apple-system, "Segoe UI", Roboto, sans-serif; background: #0d1117; color: #e6edf3; }
+  main { max-width: 640px; margin: 0 auto; padding: 18px 16px 40px; }
+  h1 { font-size: 20px; margin: 0 0 6px; }
+  p { margin: 6px 0; color: #9da7b3; }
+  button { font: inherit; font-weight: 600; border: 0; border-radius: 8px; padding: 11px 16px; margin: 10px 8px 6px 0; cursor: pointer; }
+  #go { background: #2f81f7; color: #fff; }
+  #copy { background: #30363d; color: #e6edf3; }
+  button:disabled { opacity: .5; cursor: default; }
+  #info { margin: 8px 0; color: #e6edf3; }
+  table { width: 100%; border-collapse: collapse; margin-top: 10px; font-variant-numeric: tabular-nums; }
+  td { padding: 7px 4px; border-bottom: 1px solid #21262d; vertical-align: top; }
+  td.ms { text-align: right; white-space: nowrap; font-weight: 600; width: 76px; }
+  td.bar { width: 30%; }
+  .b { height: 8px; border-radius: 4px; background: #3fb950; margin-top: 7px; }
+  .slow .b { background: #d29922; } .bad .b { background: #f85149; }
+  .city { font-weight: 600; } .host { color: #9da7b3; font-size: 13px; }
+  .ours td { background: #161b22; }
+  .note { font-size: 13px; }
+</style>
+</head>
+<body>
+<main>
+  <h1>Test des relais</h1>
+  <p>Mesure le temps d'aller-retour entre ce téléphone et des centres de données en Afrique et en Europe, pour choisir où
+    placer un relais de jeu. Faites le test en 4G (MTN, Orange…) puis en Wi-Fi, et envoyez le résultat copié.</p>
+  <p class="note">Le test contacte une vingtaine de serveurs publics (Speedtest, AWS, Cloudflare) pendant environ 30 secondes,
+    avec très peu de données. Rien n'est enregistré par CSW-Arcade.</p>
+  <button id="go">Lancer le test</button><button id="copy" disabled>Copier le résultat</button>
+  <div id="info"></div>
+  <table id="out"></table>
+</main>
+<script>
+// Mesure d'un aller-retour (on garde toujours le meilleur de plusieurs essais) :
+// - STUN (relais du VPS, Cloudflare) : comme le jeu, temps jusqu'au candidat « srflx » d'une collecte ICE ;
+// - HTTPS : la 1re requête ouvre la connexion (DNS, TCP, TLS). Si le serveur la garde ouverte, les suivantes coûtent
+//   un aller-retour (≥ 2,4 fois moins que la 1re) ; s'il la referme à chaque fois (certains serveurs Speedtest),
+//   chacune coûte TCP + TLS 1.3 + requête = 3 allers-retours, d'où la division par 3 (valeur notée ≈).
+const WORKER = 'https://csw-arcade-signaling.clausephwandji044.workers.dev';
+const ookla = (h) => ({ kind: 'http', url: `https://${h}/hello` });
+const aws = (r) => ({ kind: 'http', url: `https://dynamodb.${r}.amazonaws.com/ping` });
+const stun = (u) => ({ kind: 'stun', url: u });
+const TARGETS = [
+  ['Relais actuel (VPS Europe)', 'csw-arcade.tech, comme en match', stun('stun:2.24.63.111:3478'), true],
+  ['Cloudflare le plus proche', 'Cloudflare', stun('stun:stun.cloudflare.com:3478'), true],
+  ['Douala', 'Creolink', ookla('speedtest.creolink.cm.prod.hosts.ooklaserver.net:8080')],
+  ['Lagos', 'Melbicom (hébergeur)', ookla('speedtest-los.melbicom.net.prod.hosts.ooklaserver.net:8080')],
+  ['Lagos', 'MTN Nigeria', ookla('speedtestoj2.mtn.ng.prod.hosts.ooklaserver.net:8080')],
+  ['Lagos', 'ipNX', ookla('speedtest1.ipnxnigeria.net.prod.hosts.ooklaserver.net:8080')],
+  ['Abidjan', 'Orange CI', ookla('speedtest1.orange.ci.prod.hosts.ooklaserver.net:8080')],
+  ['Abidjan', 'MTN CI', ookla('speedtest.mtnbusiness.ci.prod.hosts.ooklaserver.net:8080')],
+  ['Cotonou', 'Moov Africa', ookla('speedtest.moov-africa.bj.prod.hosts.ooklaserver.net:8080')],
+  ['Accra', 'MTN Ghana', ookla('speedtest1.mtn.com.gh.prod.hosts.ooklaserver.net:8080')],
+  ['Kinshasa', 'Orange RDC', ookla('kin.speedtest.orange.cd.prod.hosts.ooklaserver.net:8080')],
+  ['Le Cap', 'AWS af-south-1', aws('af-south-1')],
+  ['Le Cap', 'Openserve', ookla('capetown.spdtst.saix.net.prod.hosts.ooklaserver.net:8080')],
+  ['Johannesburg', 'Teraco (Afrihost)', ookla('spdtest-teraco.afrihost.com.prod.hosts.ooklaserver.net:8080')],
+  ['Johannesburg', 'RocketNet', ookla('speedtest.rocketnet.co.za.prod.hosts.ooklaserver.net:8080')],
+  ['Marseille', 'GSL Networks', ookla('mrs2.speedtest.gslnetworks.com.prod.hosts.ooklaserver.net:8080')],
+  ['Lisbonne', 'PTServidor', ookla('speedtest.ptservidor.pt.prod.hosts.ooklaserver.net:8080')],
+  ['Paris', 'AWS eu-west-3', aws('eu-west-3')],
+  ['Francfort', 'AWS eu-central-1', aws('eu-central-1')],
+  ['Espagne', 'AWS eu-south-2', aws('eu-south-2')],
+  ['Bahreïn', 'AWS me-south-1', aws('me-south-1')],
+];
+
+const $ = (id) => document.getElementById(id);
+let lines = [];
+
+function stunOnce(url) {
+  return new Promise((resolve) => {
+    let t0 = 0;
+    let done = false;
+    let pc;
+    const fin = (v) => {
+      if (done) return;
+      done = true;
+      try { pc.close(); } catch {}
+      resolve(v);
+    };
+    setTimeout(() => fin(null), 2000);
+    try {
+      pc = new RTCPeerConnection({ iceServers: [{ urls: url }] });
+      pc.createDataChannel('rtt');
+      pc.onicecandidate = (e) => {
+        if (e.candidate && / typ srflx/.test(e.candidate.candidate) && t0) fin(performance.now() - t0);
+      };
+      pc.createOffer().then((o) => { t0 = performance.now(); return pc.setLocalDescription(o); }).catch(() => fin(null));
+    } catch {
+      fin(null);
+    }
+  });
+}
+
+async function measure({ kind, url }) {
+  if (kind === 'stun') {
+    let best = null;
+    for (let i = 0; i < 5; i++) {
+      const v = await stunOnce(url);
+      if (v !== null && (best === null || v < best)) best = v;
+    }
+    return best === null ? null : { ms: Math.round(best), approx: false };
+  }
+  const v = await rtt(url);
+  if (v === null) return null;
+  const reused = v.first / v.best >= 2.4;
+  return reused ? { ms: Math.round(v.best), approx: false } : { ms: Math.round(v.best / 3), approx: true };
+}
+
+async function rtt(url) {
+  const once = async () => {
+    const t0 = performance.now();
+    const ctl = new AbortController();
+    const timer = setTimeout(() => ctl.abort(), 4000);
+    try {
+      await fetch(`${url}${url.includes('?') ? '&' : '?'}r=${Math.random().toString(36).slice(2)}`, {
+        mode: 'no-cors', cache: 'no-store', credentials: 'omit', signal: ctl.signal,
+      });
+      return performance.now() - t0;
+    } catch {
+      return null;
+    } finally {
+      clearTimeout(timer);
+    }
+  };
+  const first = await once();
+  if (first === null) return null;
+  let best = null;
+  for (let i = 0; i < 5; i++) {
+    const v = await once();
+    if (v !== null && (best === null || v < best)) best = v;
+  }
+  return best === null ? null : { first, best };
+}
+
+function render(rows) {
+  const max = Math.max(200, ...rows.filter((r) => r.ms).map((r) => r.ms));
+  $('out').innerHTML = rows.map((r) => {
+    const cls = r.ms === null ? 'bad' : r.ms > 220 ? 'bad' : r.ms > 140 ? 'slow' : '';
+    const w = r.ms ? Math.max(4, Math.round((r.ms / max) * 100)) : 0;
+    return `<tr class="${cls}${r.ours ? ' ours' : ''}"><td><span class="city">${r.city}</span><br><span class="host">${r.host}</span></td>` +
+      `<td class="bar"><div class="b" style="width:${w}%"></div></td><td class="ms">${r.ms === null ? (r.done ? '—' : '…') : `${r.approx ? '≈' : ''}${r.ms} ms`}</td></tr>`;
+  }).join('');
+}
+
+$('go').onclick = async () => {
+  $('go').disabled = true;
+  $('copy').disabled = true;
+  const conn = navigator.connection?.effectiveType || '?';
+  let colo = '?';
+  try {
+    const g = await fetch(`${WORKER}/api/geo`, { cache: 'no-store' }).then((r) => r.json());
+    colo = g.colo || '?';
+    $('info').textContent = `Réseau : ${conn} · pays ${g.countryCode || '?'} · centre Cloudflare ${colo}`;
+  } catch {
+    $('info').textContent = `Réseau : ${conn}`;
+  }
+  const rows = TARGETS.map(([city, host, target, ours]) => ({ city, host, target, ours: Boolean(ours), ms: null, approx: false, done: false }));
+  render(rows);
+  for (const r of rows) {
+    const m = await measure(r.target);
+    r.ms = m ? m.ms : null;
+    r.approx = Boolean(m?.approx);
+    r.done = true;
+    render(rows);
+  }
+  const sorted = [...rows].sort((a, b) => (a.ms ?? 1e9) - (b.ms ?? 1e9));
+  render(sorted);
+  lines = [
+    `Test des relais CSW-Arcade · ${new Date().toISOString().slice(0, 16).replace('T', ' ')} UTC · ${$('info').textContent}`,
+    ...sorted.map((r) => `${`${r.approx ? '≈' : ''}${r.ms ?? '—'}`.padStart(5)} ms  ${r.city} (${r.host})`),
+  ];
+  $('go').disabled = false;
+  $('copy').disabled = false;
+};
+
+$('copy').onclick = async () => {
+  const text = lines.join('\n');
+  try {
+    await navigator.clipboard.writeText(text);
+    $('copy').textContent = 'Copié ✔';
+  } catch {
+    window.prompt('Copiez ce texte :', text);
+  }
+  setTimeout(() => { $('copy').textContent = 'Copier le résultat'; }, 2000);
+};
+</script>
+</body>
+</html>

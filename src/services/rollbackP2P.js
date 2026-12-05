@@ -10,6 +10,14 @@ import {
 } from './netplayPathArbiter';
 import { NetplayTelemetry } from './netplayTelemetry';
 import { getNetplayTransportMode, keepVpsIceServersOnly } from './netplayTransportMode';
+import {
+  registerRelays,
+  relayIdOfIp,
+  isOurRelayEntry,
+  orderTurnServersByRtt,
+  measureRelayRtts,
+  getKnownRelayRtts,
+} from './netplayRelays';
 
 function buildIceServers() {
   const servers = [
@@ -58,6 +66,7 @@ try {
   if (typeof localStorage !== 'undefined') {
     const saved = JSON.parse(localStorage.getItem(TURN_STORAGE_KEY) || 'null');
     if (saved && Array.isArray(saved.iceServers) && saved.iceServers.length > 0 && saved.expiresAt > Date.now()) {
+      registerRelays(saved.iceServers);
       cachedDynamicTurnServers = compactIceServers(VPS_ONLY ? keepVpsIceServersOnly(saved.iceServers) : saved.iceServers);
     }
   }
@@ -117,6 +126,7 @@ export async function fetchDynamicTurnServers() {
           data = { ...data, iceServers: keepVpsIceServersOnly(data.iceServers) };
         }
         if (data?.ok && Array.isArray(data.iceServers) && data.iceServers.length > 0) {
+          registerRelays(data.iceServers);
           cachedDynamicTurnServers = compactIceServers(data.iceServers);
           try {
             if (typeof localStorage !== 'undefined') {
@@ -328,7 +338,17 @@ export class RollbackP2PEngine {
       const isRelay = localCand?.candidateType === 'relay' || remoteCand?.candidateType === 'relay';
       const relayProto = (localCand?.relayProtocol || localCand?.protocol || remoteCand?.protocol || '').toLowerCase();
       const relayAddr = String(localCand?.address || localCand?.ip || '');
-      const isVpsRelay = isRelay && (relayAddr === VPS_TURN_IP || String(localCand?.url || '').includes(VPS_TURN_IP));
+      // L'adresse d'un candidat « relay » est celle du relais TURN : on reconnaît ainsi lequel de nos relais sert,
+      // que ce soit le nôtre ou celui de l'adversaire (avant, un relais côté adversaire seul était compté « turn-udp »)
+      const ourRelayId =
+        (localCand?.candidateType === 'relay' && relayIdOfIp(relayAddr)) ||
+        (remoteCand?.candidateType === 'relay' && relayIdOfIp(remoteCand?.address || remoteCand?.ip)) ||
+        '';
+      const isVpsRelay =
+        isRelay && (Boolean(ourRelayId) || relayAddr === VPS_TURN_IP || String(localCand?.url || '').includes(VPS_TURN_IP));
+      // Relais qui n'est pas à nous : TURN Cloudflare (seulement en mode réseau « cloudflare »)
+      this.stats.relayId = isRelay ? ourRelayId || (isVpsRelay ? 'eu' : 'cf') : '';
+      this.telemetry?.setRelayUsed(this.stats.relayId);
       const resolvedState = isRelay
         ? relayProto === 'tcp' || relayProto === 'tls'
           ? 'turn-tcp'
@@ -510,11 +530,27 @@ export class RollbackP2PEngine {
     const stunOnly = merged.filter((e) => !(e?.username && e?.credential));
     const turnOnly = merged.filter((e) => Boolean(e?.username && e?.credential));
     // En phase TURN, placer Cloudflare Anycast (94ms mesurés) avant Coturn VPS (202ms)
-    const cfTurns = turnOnly.filter((e) => !JSON.stringify(e.urls || '').includes(VPS_TURN_IP));
-    const vpsTurns = turnOnly.filter((e) => JSON.stringify(e.urls || '').includes(VPS_TURN_IP));
+    const cfTurns = turnOnly.filter((e) => !isOurRelayEntry(e));
+    const vpsTurns = turnOnly.filter((e) => isOurRelayEntry(e));
     this._stunOnlyServers = stunOnly;
-    this._lastIceServers = [...stunOnly, ...cfTurns, ...vpsTurns];
+    this._cfTurnServers = cfTurns;
+    this._ourTurnServers = vpsTurns;
     const startStunOnly = !forceRelay && Boolean(this.routingConfig?.useStunOnlyPhase1);
+    // Phase 5 : distance à chaque relais (et au Cloudflare le plus proche, pour comparer), mesurée en parallèle de la
+    // connexion. Nos relais passent du plus proche au plus lointain. Si TURN sert tout de suite (pays différents) et
+    // qu'aucune mesure récente n'existe, on l'attend au plus 600 ms.
+    const relayProbe = measureRelayRtts(merged)
+      .then((rtts) => {
+        this._setRelayRtts(rtts);
+        return rtts;
+      })
+      .catch(() => null);
+    if (!getKnownRelayRtts() && !startStunOnly && this._ourTurnServers.length > 1) {
+      await Promise.race([relayProbe, new Promise((r) => setTimeout(r, 600))]);
+    } else {
+      this._setRelayRtts(getKnownRelayRtts());
+    }
+    this._lastIceServers = this._orderedIceServers();
     this._turnEnabled = !startStunOnly;
     const initialServers = startStunOnly ? this._stunOnlyServers : this._lastIceServers;
 
@@ -671,8 +707,26 @@ export class RollbackP2PEngine {
     return null;
   }
 
+  /** STUN, puis TURN Cloudflare (mode « cloudflare » seulement), puis nos relais du plus proche au plus lointain. */
+  _orderedIceServers() {
+    return [
+      ...(this._stunOnlyServers || []),
+      ...(this._cfTurnServers || []),
+      ...orderTurnServersByRtt(this._ourTurnServers || [], this._relayRtts),
+    ];
+  }
+
+  _setRelayRtts(rtts) {
+    if (!rtts || typeof rtts !== 'object') return;
+    this._relayRtts = rtts;
+    this.stats.relayRtts = { ...rtts };
+    this.telemetry?.setRelayRtts(rtts);
+  }
+
   _applyTurnConfigToPc(forceRelay = false) {
     if (!this.pc || !this._lastIceServers || typeof this.pc.setConfiguration !== 'function') return;
+    // Les mesures de distance sont en général arrivées entre-temps (phase 1 directe de 2 à 3 s) : ordre à jour
+    if (this._ourTurnServers) this._lastIceServers = this._orderedIceServers();
     this._turnEnabled = true;
     try {
       this.pc.setConfiguration({
@@ -1082,6 +1136,9 @@ export class RollbackP2PEngine {
       // Étirement du son (match sous 60 images/s) : taux en ce moment (1 = son normal) et part du match étirée (%)
       asRatio: Number(emuStats.audioStretchRatio || 1),
       asPct: Number(emuStats.audioStretchPct || 0),
+      // Phase 5 : relais utilisé (vide = lien direct) et distance de ce joueur à chaque relais (ms)
+      relay: String(this.stats.relayId || ''),
+      relayRtts: this.stats.relayRtts ? { ...this.stats.relayRtts } : null,
       ver: String(emuStats.engineVersion || ''),
       rtt: Object.fromEntries(
         Object.entries(this.pathArbiter?.paths || {}).map(([k, p]) => [k, p.open ? (p.rttMs ?? '?') : 'x'])

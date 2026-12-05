@@ -17,6 +17,7 @@
     "test:netplay": "node tests/netplay/run.mjs",
     "test:netplay:quick": "node tests/netplay/run.mjs --quick",
     "test:netplay:son": "node --test tests/netplay/etirement-son.test.mjs",
+    "test:netplay:relais": "node --test tests/netplay/relais.test.mjs",
     "netplay:report": "node scripts/netplay-report.mjs"
   },
   "build": {

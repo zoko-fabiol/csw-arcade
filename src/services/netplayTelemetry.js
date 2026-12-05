@@ -62,6 +62,24 @@ export class NetplayTelemetry {
     if (path in this.pathTx) this.pathTx[path] += 1;
   }
 
+  /** Phase 5 : distance (ms) de ce joueur à chaque relais, et au Cloudflare le plus proche (« cf », pour comparer). */
+  setRelayRtts(rtts) {
+    if (!rtts || typeof rtts !== 'object') return;
+    const clean = {};
+    for (const [id, ms] of Object.entries(rtts)) {
+      if (/^[a-z]{2,4}$/.test(id) && Number.isFinite(ms) && ms > 0) clean[id] = Math.min(5000, Math.round(ms));
+    }
+    this.relayRtts = clean;
+  }
+
+  /** Relais vu sur la liaison à chaque relevé de la paire ICE (vide = lien direct) : le plus souvent vu l'emporte. */
+  setRelayUsed(id) {
+    const key = /^[a-z]{2,4}$/.test(String(id || '')) ? String(id) : '';
+    if (!this.relaySeen) this.relaySeen = new Map();
+    this.relaySeen.set(key, (this.relaySeen.get(key) || 0) + 1);
+    this.relayUsed = [...this.relaySeen].sort((a, b) => b[1] - a[1])[0][0];
+  }
+
   setEmuStats(stats) {
     if (stats && typeof stats === 'object') this.emuStats = { ...stats };
   }
@@ -127,6 +145,8 @@ export class NetplayTelemetry {
       avgLocalAdv: Number(emu.avgLocalAdv || 0),
       paceHoldFrames: Number(emu.paceHoldFrames || 0),
       audioStretchPct: Number(emu.audioStretchPct || 0),
+      relayRtts: this.relayRtts || {},
+      relayUsed: this.relayUsed || '',
     };
   }
 

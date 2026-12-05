@@ -1859,6 +1859,16 @@ export function UnifiedStageModal({
                   {' '}· rb coupés {p2pStats.diag.rbCut ?? 0} · désync {p2pStats.diag.csBad ?? 0} · vérif {p2pStats.diag.csOk ?? 0}
                   {' '}· avance moy. {p2pStats.diag.avgAdv ?? 0}f · rythme {p2pStats.diag.paceRate ?? 0}% ({p2pStats.diag.paceHold ?? 0}f)
                   {' '}· son ×{p2pStats.diag.asRatio ?? 1} (étiré {p2pStats.diag.asPct ?? 0}%)
+                  {' '}· liaison {p2pStats.diag.relay ? `relais ${p2pStats.diag.relay}` : 'directe'}
+                  {p2pStats.diag.relayRtts && (
+                    <>
+                      {' '}(distance{' '}
+                      {Object.entries(p2pStats.diag.relayRtts)
+                        .map(([id, ms]) => `${id} ${ms}ms`)
+                        .join(' · ')}
+                      )
+                    </>
+                  )}
                   {' '}· moteur {p2pStats.diag.ver || '?'}
                   {' '}· RTT dc {String(p2pStats.diag.rtt?.dc)}
                   {' '}/ salle {String(p2pStats.diag.rtt?.match)} / vps-ws {String(p2pStats.diag.rtt?.['vps-ws'])}

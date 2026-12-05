@@ -1,0 +1,2 @@
+# Les scripts lancés sur les serveurs Linux doivent garder des fins de ligne LF, même extraits sous Windows
+*.sh text eol=lf

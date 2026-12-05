@@ -2,7 +2,7 @@
 // avant / après une modification du moteur.
 //
 //   npm run netplay:report                       par version du moteur, depuis 30 jours
-//   npm run netplay:report -- --by=pair          par paire de pays (aussi : net, role, device, path, day, version)
+//   npm run netplay:report -- --by=pair          par paire de pays (aussi : net, role, device, path, relay, colo, day, version)
 //   npm run netplay:report -- --since=2026-12-05 --pair=CM-CM --net=4g
 //   npm run netplay:report -- --last=10          les 10 derniers rapports, un par ligne
 //   npm run netplay:report -- --json             données brutes
@@ -128,6 +128,22 @@ const rows = text
     const extras = Object.fromEntries(String(r.extras || '').split(';').filter(Boolean).map((kv) => kv.split('=')).map(([k, v]) => [k, Number(v)]));
     const iso = `${r.timestamp.replace(' ', 'T')}Z`;
     const version = r.version || ERAS.find(([t]) => iso >= t)[1];
+    // Phase 5 : distance aux relais (rt_<id>) et relais qui a porté le match (ru_<id>) ; avant, seul p2pState le dit
+    const relayRtts = Object.fromEntries(Object.entries(extras).filter(([k]) => k.startsWith('rt_')).map(([k, v]) => [k.slice(3), v]));
+    const relayUsed = Object.keys(extras).find((k) => k.startsWith('ru_'))?.slice(3) || '';
+    const tagged = Object.keys(relayRtts).length > 0;
+    const p2p = String(r.p2p || '');
+    const link = relayUsed
+      ? `relais ${relayUsed}`
+      : tagged
+        ? 'direct'
+        : p2p === 'p2p-direct'
+          ? 'direct'
+          : p2p.startsWith('turn')
+            ? 'relais ?'
+            : r.path === 'dc'
+              ? '?'
+              : r.path || '?';
     return {
       ...r,
       iso,
@@ -138,6 +154,7 @@ const rows = text
       delay: n('delay'), rollbacks: n('rollbacks'), mispred: n('mispred'), lossPct: n('lossPct'), extRecovered: n('extRecovered'),
       stallMs: n('stallMs'), desyncReq: n('desyncReq'), frameMs: n('frameMs'), aborted: n('aborted'), csBad: n('csBad'),
       csok: extras.csok, tsw: extras.tsw, ni: extras.ni, adv: extras.adv, ph: extras.ph, as: extras.as,
+      relayRtts, relayUsed, link,
     };
   })
   .filter((r) => !args.pair || r.pair === String(args.pair).toUpperCase())
@@ -170,9 +187,12 @@ function table(header, lines) {
 if (args.last) {
   const n = Number(args.last) || 10;
   table(
-    ['date (UTC)', 'version', 'paire', 'rôle', 'réseau', 'app.', 'chemin', 'durée', 'ping', 'p95', 'gigue', 'pertes', 'gel', 'délai', 'rb/min', 'avance', 'attente', 'rythme', 'son étiré', 'désync', 'coupés', 'vérif.', 'frame'],
+    ['date (UTC)', 'version', 'paire', 'rôle', 'réseau', 'app.', 'chemin', 'liaison', 'distance relais', 'cf', 'durée', 'ping', 'p95', 'gigue', 'pertes', 'gel', 'délai', 'rb/min', 'avance', 'attente', 'rythme', 'son étiré', 'désync', 'coupés', 'vérif.', 'frame'],
     rows.slice(-n).map((r) => [
-      r.timestamp.slice(5, 16), r.version, r.pair, r.role, r.net || '?', r.device, r.path, `${Math.round(r.durS / 6) / 10} min`,
+      r.timestamp.slice(5, 16), r.version, r.pair, r.role, r.net || '?', r.device, r.path, r.link,
+      Object.entries(r.relayRtts).filter(([id]) => id !== 'cf').map(([id, ms]) => `${id} ${ms}`).join(' · ') || '–',
+      r.relayRtts.cf !== undefined ? `${r.relayRtts.cf} ${r.colo || ''}`.trim() : r.colo || '–',
+      `${Math.round(r.durS / 6) / 10} min`,
       r.rttAvg, r.rttP95, r.jitter, `${r.lossPct} %`, `${r1((r.stallMs / Math.max(1, r.durS * 1000)) * 100)} %`, r.delay,
       r1(r.rollbacks / Math.max(1 / 60, r.durS / 60)), r.adv ?? '–', r.tsw ?? '–',
       r.ph === undefined ? '–' : `${r1((r.ph / Math.max(1, r.frames)) * 100)} %`,
@@ -191,9 +211,13 @@ const keyOf = {
   device: (r) => r.device,
   path: (r) => r.path,
   day: (r) => r.day,
+  // Lien direct ou relais (lequel) : dit combien de matchs ont besoin d'un relais, et ce que chacun coûte en ping
+  relay: (r) => r.link,
+  // Centre Cloudflare où arrive le joueur (DLA Douala, JNB Johannesburg, AMS…) : indique le routage de son opérateur
+  colo: (r) => r.colo || '?',
 }[by];
 if (!keyOf) {
-  console.error(`--by inconnu : ${by} (version, pair, net, role, device, path, day)`);
+  console.error(`--by inconnu : ${by} (version, pair, net, role, device, path, relay, colo, day)`);
   process.exit(2);
 }
 
@@ -234,16 +258,22 @@ function aggregate(list) {
       return d > 0 ? r1(h.reduce((a, r) => a + r.adv * r.durS, 0) / d) : '–';
     })(),
     frameMs: r1(w('frameMs')),
+    // Distance moyenne des joueurs à chaque relais (rapports ≥ phase 5), « cf » = Cloudflare le plus proche
+    relayDist: (() => {
+      const acc = new Map();
+      for (const r of list) for (const [id, ms] of Object.entries(r.relayRtts || {})) acc.set(id, [...(acc.get(id) || []), ms]);
+      return [...acc].map(([id, v]) => `${id} ${Math.round(v.reduce((a, b) => a + b, 0) / v.length)}`).join(' · ') || '–';
+    })(),
   };
 }
 
 const sorted = [...groups.entries()].sort((a, b) => (by === 'version' || by === 'day' ? a[1][0].iso.localeCompare(b[1][0].iso) : b[1].length - a[1].length));
 console.log(`Rapports de fin de match depuis ${since} UTC, par ${by} (moyennes pondérées par la durée de jeu)\n`);
 table(
-  [by, 'rapports', 'minutes', 'ping', 'p95', 'gigue', 'pertes %', 'gel %', 'délai', 'rb/min', 'désync', 'coupés', 'vérif/min', 'attente/min', 'avance hôte', 'frame ms'],
+  [by, 'rapports', 'minutes', 'ping', 'p95', 'gigue', 'pertes %', 'gel %', 'délai', 'rb/min', 'désync', 'coupés', 'vérif/min', 'attente/min', 'avance hôte', 'frame ms', 'distance relais'],
   sorted.map(([k, list]) => {
     const a = aggregate(list);
-    return [k, a.reports, a.minutes, a.ping, a.p95, a.jitter, a.loss, a.stallPct, a.delay, a.rbPerMin, a.desync, a.aborted, a.verifPerMin, a.tswPerMin, a.hostAdv, a.frameMs];
+    return [k, a.reports, a.minutes, a.ping, a.p95, a.jitter, a.loss, a.stallPct, a.delay, a.rbPerMin, a.desync, a.aborted, a.verifPerMin, a.tswPerMin, a.hostAdv, a.frameMs, a.relayDist];
   })
 );
 console.log(`
@@ -251,4 +281,7 @@ ping / p95 / gigue en ms · gel % = part du match figée en attente du réseau �
 rb/min = rollbacks par minute · désync = demandes de resync + sommes de contrôle fausses · coupés = rollbacks interrompus
 vérif/min = sommes de contrôle vérifiées par minute côté invité (moteur ≥ p4 ; ~60 attendu, 0 = détection en panne)
 attente/min = frames d'attente de la synchro du temps · avance hôte = frames d'avance moyenne de l'hôte sur l'invité
-(proche de 0 = équilibré ; les trois dernières colonnes n'existent que pour le moteur ≥ p4) · un rapport par joueur et par match.`);
+(proche de 0 = équilibré ; ces trois colonnes n'existent que pour le moteur ≥ p4) · un rapport par joueur et par match.
+distance relais = aller-retour moyen des joueurs vers chaque relais (eu = VPS en Europe, cf = Cloudflare le plus proche),
+mesuré au début du match (rapports depuis la phase 5) · --by=relay : lien direct ou relais utilisé · --by=colo : centre
+Cloudflare du joueur (routage de son opérateur).`);

@@ -456,6 +456,7 @@ test('Worker : /api/netplay-report valide, nettoie et écrit dans Analytics Engi
     pathShareDc: 100, pathShareCf: 0, pathShareVps: 0, rollbackAborted: 2, checksumMismatches: 1,
     engineVersion: '2026.12.05-p6', device: 'm', checksumsVerified: 118.6, timeSyncWaitFrames: 40, netInterruptions: -3,
     avgLocalAdv: -2.345, paceHoldFrames: 1234, audioStretchPct: 37.26,
+    relayRtts: { eu: 135.4, cf: 137, BAD: 3, toolong: 4, za: -1 }, relayUsed: 'eu',
     uid: 'NE-DOIT-PAS-ETRE-STOCKE',
   };
   const res = await worker.fetch(new Request('https://example.workers.dev/api/netplay-report', {
@@ -474,11 +475,15 @@ test('Worker : /api/netplay-report valide, nettoie et écrit dans Analytics Engi
   assert.equal(p.blobs.length, 11);
   assert.equal(p.blobs[8], '2026.12.05-p6');
   assert.equal(p.blobs[9], 'm');
-  assert.equal(p.blobs[10], 'csok=119;tsw=40;ni=0;adv=-2.3;ph=1234;as=37.3');
+  // Distances aux relais (identifiants invalides et valeurs négatives écartés) et relais qui a porté le match
+  assert.equal(p.blobs[10], 'csok=119;tsw=40;ni=0;adv=-2.3;ph=1234;as=37.3;rt_eu=135;rt_cf=137;ru_eu=1');
   assert.ok(!JSON.stringify(p).includes('NE-DOIT-PAS'));
 
-  // Ancien client (sans version) : blobs vides, compteurs à zéro
-  const old = { ...report, engineVersion: undefined, device: 'x<script>', checksumsVerified: undefined, avgLocalAdv: 'abc', audioStretchPct: undefined };
+  // Ancien client (sans version ni relais) : blobs vides, compteurs à zéro ; relais forgé ignoré
+  const old = {
+    ...report, engineVersion: undefined, device: 'x<script>', checksumsVerified: undefined, avgLocalAdv: 'abc',
+    audioStretchPct: undefined, relayRtts: ['eu', 5], relayUsed: 'eu;x=1',
+  };
   await worker.fetch(new Request('https://example.workers.dev/api/netplay-report', {
     method: 'POST', body: JSON.stringify(old),
   }), env);

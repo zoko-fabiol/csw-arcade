@@ -43,6 +43,7 @@ Pour chaque cas :
 | **avance moy.** | entre −3 et +3 (environ +2 sur l'appareil le plus rapide face à un téléphone lent, c'est voulu) | au-delà de ±4 : un joueur est toujours en retard, l'autre fait tous les rollbacks |
 | **rythme** (part de frames retenues par l'appareil rapide pour suivre le plus lent) | 0 % entre appareils égaux ; 5 à 40 % sur le PC face à un téléphone lent (25 % = téléphone à 45 images/s, 40 % = 36 images/s) | 50 % (le plafond) : le téléphone tourne sous 30 images/s, le PC reprend de l'avance et se fige |
 | **son** ×taux (étiré %) : le son est étiré sans changer de hauteur quand le match tourne durablement sous 54 images/s | ×1 et 0 % entre appareils rapides ; ×1,3 à ×2 face à un téléphone lent (×1,7 = match à 35 images/s) | ×2,2 (le plafond) en permanence : le match tourne sous 27 images/s, le son recommence à couper |
+| **liaison** directe ou relais (distance aux relais) | « directe » ; en relais, celui dont la distance est la plus petite (« relais eu » tant qu'il n'y a que le VPS) | « relais » avec une distance de plus de 200 ms : un relais plus proche raccourcirait le match ([deploy/relay/README.md](../../deploy/relay/README.md)) |
 | **Délai** | 1 à 2 f en ville, 3 à 5 f vers l'Europe | — |
 | **CPU** (temps d'une frame) | moins de 8 ms | plus de 12 ms sur téléphone : le téléphone peine |
 
@@ -60,8 +61,15 @@ Son (propre / ralenti mais continu / craquements / coupures) :
 Coupure de 3 s : reprise OK ? désync ?
 Passage dans une autre appli : reprise OK ?
 Téléphone chaud après 5 min (oui / non) :
+Liaison (directe / relais …) :
 Captures du panneau Diag : jointes
 ```
+
+## Test des relais (une fois par opérateur)
+
+Pour savoir où un relais plus proche raccourcirait les matchs : ouvrir **https://csw-arcade.tech/test-relais.html** sur un
+téléphone en 4G (Wi-Fi coupé), appuyer sur « Lancer le test » (≈ 30 s), puis « Copier le résultat » et l'envoyer. À refaire
+avec une puce de chaque opérateur (MTN, Orange…) et en Wi-Fi.
 
 ## Après les tests
 
@@ -71,6 +79,7 @@ Les rapports de fin de match arrivent tout seuls, sans nom ni adresse IP. Pour l
 npm run netplay:report -- --last=6        # les derniers matchs, un rapport par joueur
 npm run netplay:report                    # moyennes par version du moteur : comparer avant / après
 npm run netplay:report -- --by=pair       # par paire de pays (CM-CM, CM-FR, ...)
+npm run netplay:report -- --by=relay      # lien direct ou relais, et distance des joueurs à chaque relais
 ```
 
 Un rapport n'est envoyé qu'après au moins 20 secondes de jeu, à la fin du match ou à la fermeture de l'onglet.

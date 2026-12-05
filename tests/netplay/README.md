@@ -27,7 +27,11 @@ node tests/netplay/run.mjs --only=4g,vps-douala --dur=60
 node tests/netplay/run.mjs --quick --compare       # compare au banc précédent (results/latest.json)
 node tests/netplay/run.mjs --only=4g --patch=variante.js   # essaie une variante injectée dans le moteur
 npm run test:netplay:son       # tests unitaires de l'étirement du son (quelques secondes, sans navigateur)
+npm run test:netplay:relais    # tests unitaires des relais (liste, identifiants, ordre du plus proche)
 ```
+
+Le banc ne simule pas la mise en relation WebRTC : le choix du relais (phase 5) se vérifie avec ses tests unitaires,
+`node deploy/relay/check-relay.mjs <ip>` sur un vrai relais, et les rapports de fin de match (`--by=relay`).
 
 Ce qu'il faut sur la machine :
 
@@ -100,6 +104,8 @@ doit rester à 0 % : sinon il ajoute de la latence au son pour rien.
   `sans-regulateur.js` coupe le régulateur de rythme pour mesurer ce qu'il apporte, `sans-etirement.js` l'étirement du son.
 - `etirement-son.test.mjs` : tests unitaires de l'étirement (identique à ×1, durée juste et sans claquement à ×1,3 à ×2,2,
   raccord sans trou à la fin, coût de calcul).
+- `relais.test.mjs` : tests unitaires des relais TURN (liste du serveur, identifiants partagés, relais reconnus côté
+  client, rangés du plus proche au plus lointain). Ajouter un relais : [deploy/relay/README.md](../../deploy/relay/README.md).
 
 ## Pièges connus
 

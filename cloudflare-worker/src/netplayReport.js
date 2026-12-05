@@ -9,7 +9,8 @@
  *   blob9      = engineVersion (version du moteur netplay, vide avant 2026-12-05)
  *   blob10     = device ("m" téléphone / tablette, "d" ordinateur)
  *   blob11     = compteurs supplémentaires "csok=<sommes vérifiées>;tsw=<frames d'attente synchro>;ni=<coupures>;
- *                adv=<avance moyenne en frames>;ph=<frames retenues par le régulateur de rythme>"
+ *                adv=<avance moyenne en frames>;ph=<frames retenues par le régulateur de rythme>;as=<% son étiré>
+ *                [;rt_<relais>=<distance ms>…][;ru_<relais>=1 si le match est passé par ce relais]"
  *                (les 20 doubles d'Analytics Engine sont tous pris)
  *   double1..20 = durationS, frames, rttAvg, rttP95, rttMax, jitter, inputDelay, rollbacks, mispredictions,
  *                 lossPct, extFramesRecovered, holeFillFrames, stallMs, desyncRequests, avgFrameMs,
@@ -79,10 +80,28 @@ export function sanitizeNetplayReport(raw) {
   if (out.frames <= 0) return null;
   out.engineVersion = cleanString(raw.engineVersion);
   out.device = raw.device === 'm' || raw.device === 'd' ? raw.device : '';
-  out.extras = EXTRA_FIELDS.map(([short, key, min, max, dec]) => {
-    const f = 10 ** dec;
-    return `${short}=${Math.round(cleanNumber(raw[key], min, max) * f) / f}`;
-  }).join(';');
+  out.extras = [
+    ...EXTRA_FIELDS.map(([short, key, min, max, dec]) => {
+      const f = 10 ** dec;
+      return `${short}=${Math.round(cleanNumber(raw[key], min, max) * f) / f}`;
+    }),
+    ...relayExtras(raw),
+  ].join(';');
+  return out;
+}
+
+// Phase 5 : distance du joueur à chaque relais « rt_<relais>=<ms> » (ex. rt_eu=135 ; « cf » = Cloudflare le plus proche)
+// et relais qui a porté le match « ru_<relais>=1 » (absent = lien direct). Identifiants de 2 à 4 lettres, 6 au plus.
+function relayExtras(raw) {
+  const out = [];
+  const rtts = raw.relayRtts && typeof raw.relayRtts === 'object' && !Array.isArray(raw.relayRtts) ? raw.relayRtts : {};
+  for (const [id, ms] of Object.entries(rtts).slice(0, 6)) {
+    if (/^[a-z]{2,4}$/.test(id) && Number.isFinite(Number(ms)) && Number(ms) > 0) {
+      out.push(`rt_${id}=${Math.round(cleanNumber(ms, 0, 5000))}`);
+    }
+  }
+  const used = String(raw.relayUsed ?? '');
+  if (/^[a-z]{2,4}$/.test(used)) out.push(`ru_${used}=1`);
   return out;
 }
 

@@ -10,14 +10,15 @@
  * Les deux joueurs doivent être dans le même mode pour que la salle de match relaie (le lien direct marche dans tous les cas).
  */
 
-import { VPS_TURN_IP } from './netplayPathArbiter.js';
+import { isOurRelayEntry } from './netplayRelays.js';
 
 export const NETPLAY_TRANSPORT_KEY = 'csw_netplay_transport';
 
 const isTurnEntry = (e) => Boolean(e?.username && e?.credential);
-const isVpsEntry = (e) => JSON.stringify(e?.urls || '').includes(VPS_TURN_IP);
+// Nos relais : le coturn du VPS et ceux ajoutés en phase 5 (entrées marquées « relayId » par le serveur)
+const isVpsEntry = (e) => isOurRelayEntry(e);
 
-/** Mode « VPS » : seulement les serveurs STUN et le relais TURN (coturn) du VPS — aucun TURN Cloudflare. */
+/** Mode « VPS » : seulement les serveurs STUN et nos relais TURN (coturn du VPS et relais ajoutés) — aucun TURN Cloudflare. */
 export function keepVpsIceServersOnly(servers = []) {
   return (Array.isArray(servers) ? servers : []).filter((e) => !isTurnEntry(e) || isVpsEntry(e));
 }
@@ -82,7 +83,9 @@ export function describeNetplayRoute(stats = {}) {
   if (mode === 'vps') {
     if (path === 'dc' && st === 'p2p-direct') return { short: 'P2P', long: '⚡ P2P direct (UDP)' };
     if (path === 'dc' && isTurn) {
-      return { short: 'VPS', long: `🌐 VPS — relais TURN ${st === 'turn-tcp' ? 'TCP' : 'UDP'} (${ice})` };
+      // Phase 5 : nom du relais utilisé (eu = VPS en Europe, ou un relais ajouté plus près des joueurs)
+      const relay = stats?.relayId && stats.relayId !== 'eu' ? `relais ${stats.relayId}` : 'relais';
+      return { short: 'VPS', long: `🌐 VPS — ${relay} TURN ${st === 'turn-tcp' ? 'TCP' : 'UDP'} (${ice})` };
     }
     if (path === 'match') return { short: 'VPS', long: '🌐 VPS — salle de match (WebSocket binaire)' };
     if (path === 'vps-ws') return { short: 'VPS', long: '🌐 VPS — relais WebSocket (secours)' };

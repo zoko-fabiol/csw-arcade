@@ -9,6 +9,7 @@ import crypto from 'node:crypto';
 import { supportsOnlineMultiplayer } from '../utils/gameCapabilities.js';
 import { LocalFirebaseStore } from './localFirebaseStore.js';
 import { WebPushHub } from './webPushHub.js';
+import { loadRelays, buildVpsIceServers } from './netplayRelays.js';
 
 try {
   dns.setDefaultResultOrder('ipv4first');
@@ -879,24 +880,24 @@ export function setupNetplayHub(server) {
       reqMode = new URL(req.originalUrl || req.url, 'http://localhost:3003').searchParams.get('mode') || '';
     } catch {}
     if (reqMode === 'vps') {
-      const turnIp = process.env.TURN_PUBLIC_IP || '2.24.63.111';
-      const vpsServers = [{ urls: `stun:${turnIp}:3478` }, { urls: 'stun:stun.l.google.com:19302' }];
-      if (secret) {
-        try {
-          const ttl = 86400;
-          const username = `${Math.floor(Date.now() / 1000) + ttl}:cswplayer`;
-          const credential = crypto.createHmac('sha1', secret).update(username).digest('base64');
-          vpsServers.push({
-            urls: [`turn:${turnIp}:3478?transport=udp`, `turn:${turnIp}:3478?transport=tcp`],
-            username,
-            credential,
-          });
-        } catch {
-          /* STUN seul */
-        }
+      // Phase 5 : le coturn du VPS et les éventuels relais ajoutés (/etc/csw-arcade/relays.json), même secret partagé
+      const relays = loadRelays();
+      let vpsServers;
+      try {
+        vpsServers = buildVpsIceServers(relays, secret);
+      } catch {
+        vpsServers = buildVpsIceServers(relays, '');
       }
       res.statusCode = 200;
-      return res.end(JSON.stringify({ ok: true, ttl: 86400, mode: secret ? 'vps-coturn' : 'stun-only', iceServers: vpsServers }));
+      return res.end(
+        JSON.stringify({
+          ok: true,
+          ttl: 86400,
+          mode: secret ? 'vps-coturn' : 'stun-only',
+          relays: relays.map(({ id, name }) => ({ id, name })),
+          iceServers: vpsServers,
+        })
+      );
     }
 
     // 1. Relais TURN Anycast mondial (Cloudflare Calls, 330+ PoPs dont Afrique ~55-70ms depuis Douala)
