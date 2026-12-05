@@ -953,7 +953,230 @@
     // =========================================================================
     // Version du moteur netplay, remontée dans les rapports de fin de match pour comparer avant / après.
     // À changer à chaque modification du netplay (voir tests/netplay/README.md).
-    const CSW_NETPLAY_ENGINE_VERSION = '2026.12.05-p5';
+    const CSW_NETPLAY_ENGINE_VERSION = '2026.12.05-p6';
+
+    // Étirement du son sans changer sa hauteur (WSOLA, le principe de SoundTouch). Une frame émulée produit 1/60 s de
+    // son : à 35 images/s (téléphone saturé, PC qui l'attend), il ne sort que 58 % du son nécessaire, la file OpenAL
+    // (10 tampons de 5,8 ms) se vide et le son hache. On rejoue des morceaux de 30 ms en les raccordant là où l'onde
+    // ressemble le plus à la suite naturelle (recherche sur 10 ms), avec un fondu de 6 ms.
+    class CswAudioStretcher {
+      constructor(sampleRate, channels) {
+        this.sr = sampleRate;
+        this.ch = channels;
+        this.S = Math.round(sampleRate * 0.03); // morceau
+        this.K = Math.round(sampleRate * 0.01); // fenêtre de recherche du raccord
+        this.O = Math.round(sampleRate * 0.006); // fondu
+        const mk = (n) => Array.from({ length: channels }, () => new Float32Array(n));
+        this.inBuf = mk(8192);
+        this.outBuf = mk(8192);
+        this.mid = mk(this.O);
+        this.midMono = new Float32Array(this.O);
+        this.reset();
+      }
+
+      reset() {
+        this.inLen = 0;
+        this.outLen = 0;
+        this.hasMid = false; // mid = les O échantillons qui suivent naturellement la dernière sortie (fondu à venir)
+        this.natIdx = 0; // dans inBuf : suite naturelle après mid
+        this.skipFrac = 0;
+      }
+
+      static grow(bufs, need) {
+        if (bufs[0].length >= need) return bufs;
+        let n = bufs[0].length;
+        while (n < need) n *= 2;
+        return bufs.map((b) => {
+          const x = new Float32Array(n);
+          x.set(b);
+          return x;
+        });
+      }
+
+      push(chans, n) {
+        this.inBuf = CswAudioStretcher.grow(this.inBuf, this.inLen + n);
+        for (let c = 0; c < this.ch; c++) this.inBuf[c].set(chans[Math.min(c, chans.length - 1)].subarray(0, n), this.inLen);
+        this.inLen += n;
+      }
+
+      // Position du raccord dans [0, K) : corrélation normalisée avec mid (en mono), grossière (décalages de 4, un
+      // échantillon sur 8) puis fine autour du meilleur (décalages de 1, un échantillon sur 2)
+      seek() {
+        const { K, O } = this;
+        const a = this.inBuf[0];
+        const b = this.inBuf[this.ch > 1 ? 1 : 0];
+        const m0 = this.mid[0];
+        const m1 = this.mid[this.ch > 1 ? 1 : 0];
+        const mm = this.midMono;
+        for (let i = 0; i < O; i++) mm[i] = m0[i] + m1[i];
+        let best = 0;
+        let bestScore = -Infinity;
+        for (let off = 0; off < K; off += 4) {
+          let num = 0;
+          let en = 1e-9;
+          for (let i = 0; i < O; i += 8) {
+            const x = a[off + i] + b[off + i];
+            num += mm[i] * x;
+            en += x * x;
+          }
+          const s = num / Math.sqrt(en);
+          if (s > bestScore) { bestScore = s; best = off; }
+        }
+        const lo = Math.max(0, best - 3);
+        const hi = Math.min(K - 1, best + 3);
+        bestScore = -Infinity;
+        for (let off = lo; off <= hi; off++) {
+          let num = 0;
+          let en = 1e-9;
+          for (let i = 0; i < O; i += 2) {
+            const x = a[off + i] + b[off + i];
+            num += mm[i] * x;
+            en += x * x;
+          }
+          const s = num / Math.sqrt(en);
+          if (s > bestScore) { bestScore = s; best = off; }
+        }
+        return best;
+      }
+
+      // tempo = son consommé par son produit (< 1 : étire). Produit des morceaux de S - O échantillons.
+      process(tempo) {
+        const { S, K, O } = this;
+        const step = S - O;
+        for (;;) {
+          let off = 0;
+          if (!this.hasMid) {
+            if (this.inLen < S) return;
+            this.outBuf = CswAudioStretcher.grow(this.outBuf, this.outLen + step);
+            for (let c = 0; c < this.ch; c++) this.outBuf[c].set(this.inBuf[c].subarray(0, step), this.outLen);
+          } else {
+            if (this.inLen < S + K) return;
+            this.outBuf = CswAudioStretcher.grow(this.outBuf, this.outLen + step);
+            off = this.seek();
+            for (let c = 0; c < this.ch; c++) {
+              const inp = this.inBuf[c];
+              const mid = this.mid[c];
+              const out = this.outBuf[c];
+              let o = this.outLen;
+              for (let i = 0; i < O; i++) {
+                const w = i / O;
+                out[o++] = mid[i] * (1 - w) + inp[off + i] * w;
+              }
+              out.set(inp.subarray(off + O, off + step), o);
+            }
+          }
+          for (let c = 0; c < this.ch; c++) this.mid[c].set(this.inBuf[c].subarray(off + step, off + S));
+          this.hasMid = true;
+          this.outLen += step;
+          this.skipFrac += tempo * step;
+          const skip = Math.max(1, Math.floor(this.skipFrac));
+          this.skipFrac -= skip;
+          for (let c = 0; c < this.ch; c++) this.inBuf[c].copyWithin(0, skip, this.inLen);
+          this.inLen -= skip;
+          this.natIdx = off + S - skip;
+        }
+      }
+
+      // Sortie entrelacée (L R L R …) de n échantillons, pour un seul envoi au fil audio
+      pullInterleaved(dst, n) {
+        const k = Math.min(n, this.outLen);
+        const ch = this.ch;
+        for (let c = 0; c < ch; c++) {
+          const src = this.outBuf[c];
+          for (let i = 0, j = c; i < k; i++, j += ch) dst[j] = src[i];
+        }
+        for (let c = 0; c < ch; c++) this.outBuf[c].copyWithin(0, k, this.outLen);
+        this.outLen -= k;
+        return k;
+      }
+
+      // Sortie de n échantillons (complétée par du silence si la réserve manque) ; renvoie le nombre de vrais échantillons
+      pull(dst, n) {
+        const k = Math.min(n, this.outLen);
+        for (let c = 0; c < dst.length; c++) dst[c].set(this.outBuf[Math.min(c, this.ch - 1)].subarray(0, k));
+        for (let c = 0; c < this.ch; c++) this.outBuf[c].copyWithin(0, k, this.outLen);
+        this.outLen -= k;
+        return k;
+      }
+
+      // Fin de l'étirement : tout ce qui reste, dans l'ordre naturel (sortie prête, fondu en attente, son pas encore
+      // utilisé), pour raccorder sans coupure au son qui suit
+      drainAll() {
+        const rest = this.hasMid ? this.O + Math.max(0, this.inLen - this.natIdx) : this.inLen;
+        const n = this.outLen + rest;
+        const res = Array.from({ length: this.ch }, () => new Float32Array(n));
+        for (let c = 0; c < this.ch; c++) {
+          res[c].set(this.outBuf[c].subarray(0, this.outLen), 0);
+          if (this.hasMid) {
+            res[c].set(this.mid[c], this.outLen);
+            res[c].set(this.inBuf[c].subarray(this.natIdx, this.inLen), this.outLen + this.O);
+          } else {
+            res[c].set(this.inBuf[c].subarray(0, this.inLen), this.outLen);
+          }
+        }
+        this.reset();
+        return res;
+      }
+    }
+
+    // Fil audio : lit le son étiré dans un anneau et le rééchantillonne à la fréquence du contexte (interpolation
+    // cubique). Anneau vide : silence, puis reprise dès que du son arrive. Rapporte son remplissage (diagnostic).
+    // Marque « tampon déjà vu par l'étirement », posée sur l'AudioBuffer lui-même (plus rapide qu'un WeakSet)
+    const CSW_AS_SEEN = Symbol('cswAsSeen');
+    const CSW_STRETCH_WORKLET_SRC = `
+class CswStretchOut extends AudioWorkletProcessor {
+  constructor() {
+    super();
+    this.mask = (1 << 17) - 1;
+    this.buf = [new Float32Array(1 << 17), new Float32Array(1 << 17)];
+    this.w = 2;
+    this.r = 2;
+    this.t = 0;
+    this.step = 1;
+    this.empty = 0;
+    this.q = 0;
+    this.port.onmessage = (e) => {
+      const d = e.data;
+      if (d.rate) this.step = d.rate / sampleRate;
+      const nch = d.nch || 1;
+      const n = d.data ? Math.floor(d.data.length / nch) : (d.silence | 0);
+      if (n <= 0 || this.w - this.r + n > this.mask - 4) return;
+      for (let c = 0; c < 2; c++) {
+        const dst = this.buf[c];
+        if (!d.data) { for (let i = 0; i < n; i++) dst[(this.w + i) & this.mask] = 0; continue; }
+        const off = Math.min(c, nch - 1);
+        for (let i = 0, j = off; i < n; i++, j += nch) dst[(this.w + i) & this.mask] = d.data[j];
+      }
+      this.w += n;
+    };
+  }
+  process(inputs, outputs) {
+    const out = outputs[0];
+    const m = this.mask;
+    for (let i = 0; i < out[0].length; i++) {
+      if (this.w - this.r < 3) {
+        for (let c = 0; c < out.length; c++) out[c][i] = 0;
+        this.empty += 1;
+        continue;
+      }
+      const t = this.t;
+      for (let c = 0; c < out.length; c++) {
+        const b = this.buf[Math.min(c, 1)];
+        const xm = b[(this.r - 1) & m], x0 = b[this.r & m], x1 = b[(this.r + 1) & m], x2 = b[(this.r + 2) & m];
+        const c1 = 0.5 * (x1 - xm), c2 = xm - 2.5 * x0 + 2 * x1 - 0.5 * x2, c3 = 0.5 * (x2 - xm) + 1.5 * (x0 - x1);
+        out[c][i] = ((c3 * t + c2) * t + c1) * t + x0;
+      }
+      this.t += this.step;
+      const k = Math.floor(this.t);
+      this.t -= k;
+      this.r += k;
+    }
+    if (++this.q % 16 === 0) this.port.postMessage({ fill: this.w - this.r, empty: this.empty });
+    return true;
+  }
+}
+registerProcessor('csw-stretch-out', CswStretchOut);
+`;
 
     class CswGgpoEngine {
       constructor() {
@@ -1017,6 +1240,35 @@
         this.paceRate = 0;
         this.paceOut = 0;
         this.paceAcc = 0;
+
+        // Étirement du son quand le match tourne durablement sous 60 images/s (voir CswAudioStretcher et
+        // installAudioStretch). Production de son mesurée hors gels réseau : une coupure ne déclenche rien, un pair lent
+        // (ou ce téléphone) oui. Le taux d'étirement suit la production, corrigé pour garder ~40 ms de son en file.
+        this.audioStretchEnabled = true;
+        this.AS_ON_BELOW = 0.9; // production < 90 % du temps réel (≈ 54 images/s)...
+        this.AS_ON_WINDOWS = 4; // ... pendant 4 mesures de 400 ms
+        this.AS_OFF_ABOVE = 0.95; // (banc : un match à 58 images/s, retenues GGPO comprises, ne doit pas déclencher)
+        this.AS_OFF_WINDOWS = 4;
+        this.AS_LEAD_TARGET = 0.04; // s de son en file visés pendant l'étirement
+        this.AS_MAX_RATIO = 2.2;
+        this.asSt = null;
+        this.asActive = false;
+        this.asRatio = 1;
+        this.asProd = 1;
+        this.asWinStart = 0;
+        this.asWinSec = 0;
+        this.asWinStall0 = 0;
+        this.asLow = 0;
+        this.asHigh = 0;
+        this.asLead = 0.05;
+        this.asSilence = new Map();
+        this.asWorkletReady = false;
+        this.asNode = null; // sortie AudioWorklet du son étiré
+        this.asReport = null; // dernier rapport du fil audio (remplissage, échantillons manquants)
+        this.asNext = 0; // heure (contexte audio) de la fin de notre file de son étiré
+        this.asT0 = 0;
+        this.asActiveSince = 0;
+        this.asActiveMs = 0;
 
         // Coupure réseau façon GGPO : au-delà de 750 ms de gel on l'affiche (« connexion instable »), au-delà de
         // 15 s l'adversaire est considéré comme déconnecté (même délai de grâce que le serveur VPS pour une reconnexion).
@@ -1145,6 +1397,10 @@
           // Dont frames retenues par le régulateur de rythme (pair plus lent), et part de frames retenues en ce moment (%)
           paceHoldFrames: 0,
           paceRatePct: 0,
+          // Étirement du son : part du match étirée (%), taux d'étirement en ce moment (1 = son normal), fois où la file de son étiré s'est vidée
+          audioStretchPct: 0,
+          audioStretchRatio: 1,
+          audioStretchStarved: 0,
           netInterruptions: 0,
           // Rollbacks dont la resimulation a dû s'arrêter avant la frame courante (émulateur occupé) = désync certaine
           rollbackAborted: 0,
@@ -1335,6 +1591,242 @@
         if (!patched) return;
         for (const q of patched) {
           try { delete q.push; } catch {}
+        }
+      }
+
+      // Étirement du son : branché juste avant la planification des tampons OpenAL. Pendant l'étirement, chaque nouveau
+      // tampon part dans l'étireur et OpenAL joue à sa place un silence de même durée ; le son étiré sort par notre
+      // propre file. Seule la sortie audio change : l'émulation n'en sait rien (aucun effet sur le déterminisme).
+      // À 60 images/s les tampons passent sans être touchés. Les tampons d'un rollback silencieux (rangés en tête,
+      // « déjà joués ») ne sont jamais vus.
+      installAudioStretch() {
+        this.module = this.module || getWasmModule();
+        const AL = this.module?.AL;
+        if (!AL || AL.__cswStretch || typeof AL.scheduleSourceAudio !== 'function') return;
+        // Sortie du son étiré : un AudioWorklet (fil audio), pas un nœud Web Audio par morceau (coûteux sur le fil
+        // principal d'un téléphone déjà saturé). Sans AudioWorklet, pas d'étirement : le son reste comme avant.
+        const actx = AL.currentCtx?.audioCtx;
+        if (actx?.audioWorklet && typeof AudioWorkletNode === 'function') {
+          try {
+            const url = URL.createObjectURL(new Blob([CSW_STRETCH_WORKLET_SRC], { type: 'application/javascript' }));
+            actx.audioWorklet.addModule(url).then(
+              () => { this.asWorkletReady = true; },
+              (e) => console.warn('[CSW] étirement du son indisponible :', e)
+            );
+          } catch (e) {
+            console.warn('[CSW] étirement du son indisponible :', e);
+          }
+        }
+        const engine = this;
+        const orig = AL.scheduleSourceAudio;
+        AL.scheduleSourceAudio = function (src, lookahead) {
+          if (engine.audioStretchEnabled) {
+            try {
+              engine.stretchNewAudio(src);
+            } catch (e) {
+              engine.audioStretchEnabled = false;
+              console.warn('[CSW] étirement du son désactivé :', e);
+            }
+          }
+          return orig.call(this, src, lookahead);
+        };
+        AL.__cswStretch = true;
+        this.asT0 = performance.now();
+      }
+
+      // Son déjà en file devant le premier nouveau tampon (s)
+      audioLeadSeconds(src, firstNew, now) {
+        if (src.state !== 0x1012) return 0;
+        const aq = src.audioQueue || [];
+        let cursor = src.bufsProcessed;
+        for (const a of aq) cursor += (a._skipCount || 0) + 1;
+        let lead = 0;
+        if (aq.length) {
+          const last = aq[aq.length - 1];
+          lead = Math.max(0, last._startTime + last._duration - now);
+        }
+        for (let i = cursor; i < firstNew && i < src.bufQueue.length; i++) {
+          const b = src.bufQueue[i];
+          if (b && b.id !== 0 && b.audioBuf) lead += b.audioBuf.duration;
+        }
+        return lead;
+      }
+
+      // Production de son par seconde de temps réel, hors gels réseau (attente du pair), par fenêtres de 400 ms
+      measureAudioProduction(sec, nowMs) {
+        if (!this.asWinStart) {
+          this.asWinStart = nowMs;
+          this.asWinSec = 0;
+          this.asWinStall0 = this.stats.stallMs || 0;
+        }
+        this.asWinSec += sec;
+        const el = nowMs - this.asWinStart;
+        if (el < 400) return;
+        const stall = Math.max(0, (this.stats.stallMs || 0) - this.asWinStall0);
+        const runMs = el - stall;
+        const producedSec = this.asWinSec;
+        this.asWinStart = nowMs;
+        this.asWinSec = 0;
+        this.asWinStall0 = this.stats.stallMs || 0;
+        // Fenêtre surtout figée, ou trou (onglet masqué, chargement) : pas significative
+        if (runMs < 200 || el > 2000) return;
+        const rate = Math.min(1.5, producedSec / (runMs / 1000));
+        // Jeu presque arrêté sans gel compté (synchro de la frame 0, pause) : ce n'est pas un appareil lent
+        if (rate < 0.3) return;
+        this.asProd += 0.3 * (rate - this.asProd);
+        if (this.asProd < this.AS_ON_BELOW) { this.asLow += 1; this.asHigh = 0; }
+        else if (this.asProd > this.AS_OFF_ABOVE) { this.asHigh += 1; this.asLow = 0; }
+        else { this.asLow = 0; this.asHigh = 0; }
+      }
+
+      setAudioStretchActive(on, nowMs) {
+        if (on === this.asActive) return;
+        this.asActive = on;
+        if (on) {
+          this.asActiveSince = nowMs;
+          this.asLead = this.AS_LEAD_TARGET;
+        } else {
+          this.asActiveMs += nowMs - this.asActiveSince;
+          this.asRatio = 1;
+        }
+      }
+
+      // Tampon de silence partagé, de la même durée qu'un tampon OpenAL : la file d'Emscripten garde exactement son
+      // rythme (RetroArch ne voit aucune différence) mais ne joue plus rien pendant l'étirement
+      audioSilence(ctx, nch, n, sr) {
+        const last = this.asSilenceLast;
+        if (last && last.length === n && last.numberOfChannels === nch && last.sampleRate === sr) return last;
+        const key = `${nch}:${n}:${sr}`;
+        let s = this.asSilence.get(key);
+        if (!s) {
+          s = ctx.createBuffer(nch, n, sr);
+          this.asSilence.set(key, s);
+          s[CSW_AS_SEEN] = true;
+        }
+        this.asSilenceLast = s;
+        return s;
+      }
+
+      // Nœud de sortie (AudioWorklet), créé au premier étirement et branché sur le gain de la source OpenAL : même
+      // volume, même coupure du son que le son normal
+      ensureStretchOutput(ctx, dest) {
+        if (this.asNode) return true;
+        if (!this.asWorkletReady || !dest) return false;
+        try {
+          const node = new AudioWorkletNode(ctx, 'csw-stretch-out', { numberOfInputs: 0, numberOfOutputs: 1, outputChannelCount: [2] });
+          node.port.onmessage = (e) => { this.asReport = e.data; };
+          node.connect(dest);
+          this.asNode = node;
+          return true;
+        } catch (e) {
+          this.asWorkletReady = false;
+          console.warn('[CSW] étirement du son indisponible :', e);
+          return false;
+        }
+      }
+
+      // Envoie du son entrelacé (tableau cédé au fil audio) ; asNext = heure où notre file se termine
+      playStretched(ctx, data, nch, sr) {
+        const n = Math.floor(data.length / nch);
+        if (n <= 0 || !this.asNode) return;
+        const now = ctx.currentTime;
+        if (this.asNext < now) {
+          if (this.asNext > 0) this.stats.audioStretchStarved += 1;
+          this.asNext = now;
+        }
+        // File anormalement longue (contexte audio suspendu) : jeter plutôt qu'accumuler du retard
+        if (this.asNext - now > 0.3) return;
+        this.asNode.port.postMessage({ rate: sr, nch, data }, [data.buffer]);
+        this.asNext += n / sr;
+      }
+
+      // Envoi par lots d'au moins 40 ms tant que la file tient : chaque envoi coûte sur le fil principal
+      flushStretched(ctx, sr, force = false) {
+        const st = this.asSt;
+        const n = st.outLen;
+        if (n === 0) return;
+        if (!force && n < sr * 0.04 && this.asNext - ctx.currentTime > 0.025) return;
+        const out = new Float32Array(n * st.ch);
+        st.pullInterleaved(out, n);
+        this.playStretched(ctx, out, st.ch, sr);
+      }
+
+      stretchNewAudio(src) {
+        const q = src?.bufQueue;
+        const ctx = src?.context?.audioCtx;
+        if (!Array.isArray(q) || !ctx) return;
+        // Les nouveaux tampons sont toujours en fin de file (alSourceQueueBuffers ajoute à la fin) : remonter depuis la fin
+        const lo = Math.max(0, src.bufsProcessed);
+        let first = q.length;
+        while (first > lo) {
+          const b = q[first - 1];
+          if (!b || b.id === 0 || !b.audioBuf || b.audioBuf[CSW_AS_SEEN]) break;
+          first -= 1;
+        }
+        if (first >= q.length) return;
+        const nowMs = performance.now();
+        const now = ctx.currentTime;
+        const live = isNetplaySession && !window.__cswSyncTestActive && document.visibilityState === 'visible';
+        if (this.asActive) {
+          // Son en file = déjà envoyé au fil audio + prêt mais pas encore envoyé
+          const lead = Math.max(0, this.asNext - now) + this.asSt.outLen / this.asSt.sr;
+          this.asLead += 0.3 * (lead - this.asLead);
+          const base = 1 / Math.max(0.45, this.asProd);
+          const err = (this.AS_LEAD_TARGET - this.asLead) / this.AS_LEAD_TARGET;
+          this.asRatio = Math.max(1, Math.min(this.AS_MAX_RATIO, base * (1 + 0.3 * err)));
+        }
+        for (let i = first; i < q.length; i++) {
+          const b = q[i];
+          if (!b || b.id === 0 || !b.audioBuf || b.audioBuf[CSW_AS_SEEN]) continue;
+          const ab = b.audioBuf;
+          ab[CSW_AS_SEEN] = true;
+          const n = ab.length;
+          const nch = ab.numberOfChannels;
+          const sr = ab.sampleRate;
+          if (live) this.measureAudioProduction(n / sr, nowMs);
+          const turnOn = live && !this.asActive && this.asLow >= this.AS_ON_WINDOWS && this.ensureStretchOutput(ctx, src.gain);
+          const turnOff = this.asActive && (!live || this.asHigh >= this.AS_OFF_WINDOWS);
+          if (turnOn) {
+            if (!this.asSt || this.asSt.sr !== sr || this.asSt.ch !== nch) this.asSt = new CswAudioStretcher(sr, nch);
+            else this.asSt.reset();
+            this.setAudioStretchActive(true, nowMs);
+            this.asRatio = Math.max(1, Math.min(this.AS_MAX_RATIO, 1 / Math.max(0.45, this.asProd)));
+            // Notre son prend la suite de ce qu'OpenAL a déjà en file (audible) : silence d'attente dans l'anneau
+            const start = now + this.audioLeadSeconds(src, i, now);
+            const pad = Math.round((start - Math.max(now, this.asNext)) * sr);
+            if (pad > 0) this.asNode.port.postMessage({ rate: sr, silence: pad });
+            this.asNext = Math.max(start, this.asNext);
+          }
+          if (!this.asActive) continue;
+          const st = this.asSt;
+          const chans = [];
+          for (let c = 0; c < nch; c++) chans.push(ab.getChannelData(c));
+          if (turnOff) {
+            // Fin : le reste de l'étirement dans notre file, puis OpenAL reprend la main, décalé par un silence pour
+            // commencer exactement où notre son s'arrête (ni trou ni chevauchement)
+            const rest = st.drainAll();
+            const m = rest[0].length;
+            const inter = new Float32Array(m * nch);
+            for (let c = 0; c < nch; c++) {
+              const r = rest[Math.min(c, rest.length - 1)];
+              for (let k = 0, j = c; k < m; k++, j += nch) inter[j] = r[k];
+            }
+            this.playStretched(ctx, inter, nch, sr);
+            const openalEnd = now + this.audioLeadSeconds(src, i, now);
+            const pad = Math.max(0, Math.round((this.asNext - Math.max(now, openalEnd)) * sr));
+            if (pad > 0) {
+              const out = ctx.createBuffer(nch, pad + n, sr);
+              for (let c = 0; c < nch; c++) out.getChannelData(c).set(chans[c], pad);
+              out[CSW_AS_SEEN] = true;
+              b.audioBuf = out;
+            }
+            this.setAudioStretchActive(false, nowMs);
+            continue;
+          }
+          st.push(chans, n);
+          st.process(1 / this.asRatio);
+          b.audioBuf = this.audioSilence(ctx, nch, n, sr);
+          this.flushStretched(ctx, sr);
         }
       }
 
@@ -2704,6 +3196,11 @@
           // > 0 : ce joueur est en avance (il reçoit les inputs du pair en retard et fait les rollbacks)
           this.stats.avgLocalAdv = this.riftSamples > 0 ? Math.round((this.riftSum / this.riftSamples) * 10) / 10 : 0;
           this.stats.paceRatePct = Math.round(this.paceOut * 1000) / 10;
+          this.stats.audioStretchRatio = this.asActive ? Math.round(this.asRatio * 100) / 100 : 1;
+          if (this.asT0) {
+            const activeMs = this.asActiveMs + (this.asActive ? now - this.asActiveSince : 0);
+            this.stats.audioStretchPct = Math.round((activeMs / Math.max(1, now - this.asT0)) * 1000) / 10;
+          }
           notifyParent('ROLLBACK_TELEMETRY', { stats: { ...this.stats } });
         }
       }
@@ -2975,6 +3472,7 @@
           // Réappliquer (forcé) : EmulatorJS a pu remettre sa propre VSync pendant le démarrage
           this.applyLoopTiming(true);
           this.installAudioUnderrunGuard();
+          this.installAudioStretch();
 
           notifyParent('NETPLAY_EMU_READY', { isHost: netplayPlayerIndex === 0, isSpectator: netplayPlayerIndex === 2 });
           if (netplayPlayerIndex === 2) {

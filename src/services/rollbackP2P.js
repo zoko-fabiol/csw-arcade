@@ -1079,6 +1079,9 @@ export class RollbackP2PEngine {
       // Régulateur de rythme face à un pair plus lent : frames retenues et part retenue en ce moment (%)
       paceHold: Number(emuStats.paceHoldFrames || 0),
       paceRate: Number(emuStats.paceRatePct || 0),
+      // Étirement du son (match sous 60 images/s) : taux en ce moment (1 = son normal) et part du match étirée (%)
+      asRatio: Number(emuStats.audioStretchRatio || 1),
+      asPct: Number(emuStats.audioStretchPct || 0),
       ver: String(emuStats.engineVersion || ''),
       rtt: Object.fromEntries(
         Object.entries(this.pathArbiter?.paths || {}).map(([k, p]) => [k, p.open ? (p.rttMs ?? '?') : 'x'])

@@ -10,7 +10,7 @@ avec Chromium sans écran :
 - Les mesures sont prises à chaque rafraîchissement d'écran :
   - images par seconde et saccades ;
   - coût d'une frame et d'un rollback ;
-  - son (creux, avance) ;
+  - son : part de silence réelle (temps non couvert par le son planifié), part du match où le son est étiré, creux ;
   - temps de gel ;
   - sommes de contrôle hôte / invité.
 
@@ -26,6 +26,7 @@ node tests/netplay/run.mjs --long                  # matchs de 5 minutes par pro
 node tests/netplay/run.mjs --only=4g,vps-douala --dur=60
 node tests/netplay/run.mjs --quick --compare       # compare au banc précédent (results/latest.json)
 node tests/netplay/run.mjs --only=4g --patch=variante.js   # essaie une variante injectée dans le moteur
+npm run test:netplay:son       # tests unitaires de l'étirement du son (quelques secondes, sans navigateur)
 ```
 
 Ce qu'il faut sur la machine :
@@ -72,6 +73,11 @@ de résumé de chaque joueur affiche « gels visibles » (au moins 50 ms sans im
 retenues par seconde par le régulateur) et « boucle » : le temps de calcul du moteur par seconde, dont les sauvegardes d'état et
 les rollbacks. Un joueur à ~800 ms/s est saturé.
 
+Le « son » de la ligne de résumé donne la part de silence réelle, la part du match où le son a été étiré et le taux d'étirement
+en fin de match. Le moteur étire le son sans changer sa hauteur dès que le match tourne durablement sous ~54 images/s
+(production de son mesurée hors gels réseau : une coupure ne déclenche rien). Au repos et entre appareils rapides, l'étirement
+doit rester à 0 % : sinon il ajoute de la latence au son pour rien.
+
 ## Quand le moteur change
 
 1. Changer `CSW_NETPLAY_ENGINE_VERSION` dans `public/app/stages/emu-frame.html`. Cette version est remontée dans les rapports de fin
@@ -91,7 +97,9 @@ les rollbacks. Un joueur à ~800 ms/s est saturé.
 - `harness/duo.html` : la page d'un joueur. Elle joue le rôle de la fenêtre parente (synchro Frame 0, MessagePort vers le relais).
 - `harness/relay-worker.js` : le réseau simulé.
 - `variantes/` : des variantes du moteur à essayer avec `--patch`, avec leurs résultats. Par exemple,
-  `sans-regulateur.js` coupe le régulateur de rythme pour mesurer ce qu'il apporte.
+  `sans-regulateur.js` coupe le régulateur de rythme pour mesurer ce qu'il apporte, `sans-etirement.js` l'étirement du son.
+- `etirement-son.test.mjs` : tests unitaires de l'étirement (identique à ×1, durée juste et sans claquement à ×1,3 à ×2,2,
+  raccord sans trou à la fin, coût de calcul).
 
 ## Pièges connus
 

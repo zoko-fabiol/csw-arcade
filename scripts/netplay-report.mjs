@@ -137,7 +137,7 @@ const rows = text
       durS: n('durS'), frames: n('frames'), rttAvg: n('rttAvg'), rttP95: n('rttP95'), rttMax: n('rttMax'), jitter: n('jitter'),
       delay: n('delay'), rollbacks: n('rollbacks'), mispred: n('mispred'), lossPct: n('lossPct'), extRecovered: n('extRecovered'),
       stallMs: n('stallMs'), desyncReq: n('desyncReq'), frameMs: n('frameMs'), aborted: n('aborted'), csBad: n('csBad'),
-      csok: extras.csok, tsw: extras.tsw, ni: extras.ni, adv: extras.adv, ph: extras.ph,
+      csok: extras.csok, tsw: extras.tsw, ni: extras.ni, adv: extras.adv, ph: extras.ph, as: extras.as,
     };
   })
   .filter((r) => !args.pair || r.pair === String(args.pair).toUpperCase())
@@ -170,12 +170,13 @@ function table(header, lines) {
 if (args.last) {
   const n = Number(args.last) || 10;
   table(
-    ['date (UTC)', 'version', 'paire', 'rôle', 'réseau', 'app.', 'chemin', 'durée', 'ping', 'p95', 'gigue', 'pertes', 'gel', 'délai', 'rb/min', 'avance', 'attente', 'rythme', 'désync', 'coupés', 'vérif.', 'frame'],
+    ['date (UTC)', 'version', 'paire', 'rôle', 'réseau', 'app.', 'chemin', 'durée', 'ping', 'p95', 'gigue', 'pertes', 'gel', 'délai', 'rb/min', 'avance', 'attente', 'rythme', 'son étiré', 'désync', 'coupés', 'vérif.', 'frame'],
     rows.slice(-n).map((r) => [
       r.timestamp.slice(5, 16), r.version, r.pair, r.role, r.net || '?', r.device, r.path, `${Math.round(r.durS / 6) / 10} min`,
       r.rttAvg, r.rttP95, r.jitter, `${r.lossPct} %`, `${r1((r.stallMs / Math.max(1, r.durS * 1000)) * 100)} %`, r.delay,
       r1(r.rollbacks / Math.max(1 / 60, r.durS / 60)), r.adv ?? '–', r.tsw ?? '–',
-      r.ph === undefined ? '–' : `${r1((r.ph / Math.max(1, r.frames)) * 100)} %`, r.desyncReq + r.csBad, r.aborted, r.csok ?? '–', `${r.frameMs} ms`,
+      r.ph === undefined ? '–' : `${r1((r.ph / Math.max(1, r.frames)) * 100)} %`,
+      r.as === undefined ? '–' : `${r.as} %`, r.desyncReq + r.csBad, r.aborted, r.csok ?? '–', `${r.frameMs} ms`,
     ])
   );
   process.exit(0);

@@ -52,6 +52,8 @@ const EXTRA_FIELDS = [
   ['adv', 'avgLocalAdv', -60, 60, 1],
   // Frames retenues par le régulateur de rythme (pair plus lent, moteur ≥ p5)
   ['ph', 'paceHoldFrames', 0, 10_000_000, 0],
+  // Part du match où le son a été étiré (match sous 60 images/s, moteur ≥ p6), en %
+  ['as', 'audioStretchPct', 0, 100, 1],
 ];
 
 function cleanString(v, max = 24) {

@@ -50,6 +50,48 @@ function probe() {
     const t = performance.now();
     try { return origTick2.call(this); } finally { R.tickMs += performance.now() - t; }
   };
+  // Temps passé à étirer le son (moteur ≥ p6)
+  R.asMs = 0;
+  const origAs = eng.stretchNewAudio;
+  if (typeof origAs === 'function') {
+    eng.stretchNewAudio = function (...a) {
+      const t = performance.now();
+      try { return origAs.apply(this, a); } finally { R.asMs += performance.now() - t; }
+    };
+  }
+  // Part de silence réelle : temps couvert par du son planifié (union des intervalles), source arrêtée comprise.
+  // Tampons OpenAL (sauf les silences joués à la place pendant l'étirement) + file de son étiré du moteur (p6).
+  R.iv = [];
+  R.ac0 = 0;
+  try {
+    const AL = m.AL;
+    const ac = AL.currentCtx.audioCtx;
+    R.ac0 = ac.currentTime;
+    const tag = Symbol('bench');
+    const origSched = AL.scheduleSourceAudio;
+    AL.scheduleSourceAudio = function (src, ...rest) {
+      const ret = origSched.call(this, src, ...rest);
+      try {
+        const silent = eng.asSilence ? new Set(eng.asSilence.values()) : null;
+        for (const node of src.audioQueue || []) {
+          if (node[tag]) continue;
+          node[tag] = 1;
+          if (silent && silent.has(node.buffer)) continue;
+          R.iv.push([node._startTime, node._startTime + node._duration]);
+        }
+      } catch {}
+      return ret;
+    };
+    const origPlay = eng.playStretched;
+    if (typeof origPlay === 'function') {
+      eng.playStretched = function (ctx, ...rest) {
+        const before = Math.max(this.asNext || 0, ctx.currentTime);
+        const ret = origPlay.call(this, ctx, ...rest);
+        if (this.asNext > before) R.iv.push([before, this.asNext]);
+        return ret;
+      };
+    }
+  } catch {}
   const origRb = eng.executeRollback;
   eng.executeRollback = function (...a) {
     R.inRb = true;
@@ -112,6 +154,7 @@ function probe() {
 function collect() {
   const R = window.__benchR;
   const eng = window.__cswGgpoEngine;
+  const m = getWasmModule();
   R.stop = true;
   clearInterval(R.bot);
   const el = (performance.now() - R.t0) / 1000;
@@ -136,8 +179,25 @@ function collect() {
       freezesPerMin: r1((R.freezes / el) * 60), maxFreezeMs: Math.round(R.maxFreeze * 16.7),
     },
     frameMs: { p50: q(R.fMs, 0.5), p95: q(R.fMs, 0.95), p99: q(R.fMs, 0.99) },
-    cost: { snapsPerS: r1(R.snaps / el), snapMsPerS: r1(R.snapMs / el), loopMsPerS: Math.round(R.tickMs / el), rbMsPerS: Math.round(R.rbMs.reduce((a, b) => a + b, 0) / el) },
-    audio: { underruns: R.under, leadAvgMs: Math.round((R.leadSum / Math.max(1, R.leadN)) * 1000), leadMinMs: Math.round(R.leadMin * 1000), asyncSleepPct: r1((R.sleeps / Math.max(1, R.frames)) * 100) },
+    cost: { snapsPerS: r1(R.snaps / el), snapMsPerS: r1(R.snapMs / el), loopMsPerS: Math.round(R.tickMs / el), rbMsPerS: Math.round(R.rbMs.reduce((a, b) => a + b, 0) / el), stretchMsPerS: r1(R.asMs / el) },
+    audio: {
+      silencePct: (() => {
+        try {
+          const now = m.AL.currentCtx.audioCtx.currentTime;
+          const el = now - R.ac0;
+          const iv = R.iv.map(([s, e]) => [Math.max(s, R.ac0), Math.min(e, now)]).filter(([s, e]) => e > s).sort((a, b) => a[0] - b[0]);
+          let covered = 0;
+          let until = R.ac0;
+          for (const [s, e] of iv) {
+            const from = Math.max(s, until);
+            if (e > from) covered += e - from;
+            if (e > until) until = e;
+          }
+          return el > 0 ? r1(Math.max(0, 100 * (1 - covered / el))) : null;
+        } catch { return null; }
+      })(),
+      stretchPct: s.audioStretchPct ?? null, stretchRatio: s.audioStretchRatio ?? null, stretchStarved: d('audioStretchStarved'),
+      underruns: R.under,leadAvgMs: Math.round((R.leadSum / Math.max(1, R.leadN)) * 1000), leadMinMs: Math.round(R.leadMin * 1000), asyncSleepPct: r1((R.sleeps / Math.max(1, R.frames)) * 100) },
     rollback: { count: R.rbCount, frames: R.rbFrames, framesPerS: r1(R.rbFrames / el), avgDepth: r1(R.rbFrames / Math.max(1, R.rbCount)), msP50: q(R.rbMs, 0.5), msP95: q(R.rbMs, 0.95), aborted: d('rollbackAborted') },
     net: { stallMs: Math.round(d('stallMs')), stallPct: r1((d('stallMs') / (el * 1000)) * 100), timeSyncWaitFrames: d('timeSyncWaitFrames'), interruptions: d('netInterruptions'), inputDelay: eng.INPUT_DELAY, maxRollback: eng.MAX_ROLLBACK, pktLost: d('pktLost'), avgAdv: s.avgLocalAdv ?? null, paceHoldsPerS: r1(d('paceHoldFrames') / el), paceRatePct: s.paceRatePct ?? null },
     sync: {
@@ -166,12 +226,14 @@ export async function runDuo({ rom, net, cpuHost = 1, cpuGuest = 1, durS, port =
   try {
     const ctx = await browser.newContext();
     const pages = {};
+    const cdp = {};
     for (const role of ROLES) {
       const p = await ctx.newPage();
       p.on('console', (msg) => logs[role].push(`[${msg.type()}] ${msg.text()}`));
       p.on('pageerror', (e) => logs[role].push(`[pageerror] ${e.message}`));
       const rate = role === 'host' ? cpuHost : cpuGuest;
-      if (rate > 1) await (await ctx.newCDPSession(p)).send('Emulation.setCPUThrottlingRate', { rate });
+      cdp[role] = await ctx.newCDPSession(p);
+      if (rate > 1) await cdp[role].send('Emulation.setCPUThrottlingRate', { rate });
       pages[role] = p;
     }
     const pingMs = Math.round(2 * (net.owd || 0) + (net.jitter || 0) * 2 + 10);
@@ -220,6 +282,16 @@ export async function runDuo({ rom, net, cpuHost = 1, cpuGuest = 1, durS, port =
       const c = await frames.guest.evaluate(() => ({ vsync: window.__cswGgpoEngine.loopVsync, mode: getWasmModule().MainLoop.timingMode }));
       hidden = { loopWhileHidden: a.mode, fpsWhileHidden: Math.round(((b.f - a.f) / (b.t - a.t)) * 10000) / 10, loopAfter: c.mode, vsyncAfter: c.vsync };
       await sleep(Math.max(0, (durS - hideAtS - hideForS - 1) * 1000));
+    } else if (process.env.NETPLAY_PROFILE && durS >= 25) {
+      // Profil processeur de l'invité au milieu du match (outil de mise au point) : NETPLAY_PROFILE=chemin.cpuprofile
+      await sleep(10000);
+      await cdp.guest.send('Profiler.enable');
+      await cdp.guest.send('Profiler.setSamplingInterval', { interval: 200 });
+      await cdp.guest.send('Profiler.start');
+      await sleep((durS - 20) * 1000);
+      const { profile } = await cdp.guest.send('Profiler.stop');
+      (await import('node:fs')).writeFileSync(process.env.NETPLAY_PROFILE, JSON.stringify(profile));
+      await sleep(10000);
     } else {
       await sleep(durS * 1000);
     }

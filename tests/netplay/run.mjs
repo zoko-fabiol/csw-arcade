@@ -127,8 +127,9 @@ function summaryLine(x) {
   return (
     `${x.fps} img/s · ${x.vsync.okPct} % sans saccade · gels visibles ${x.vsync.freezesPerMin ?? '?'}/min (max ${x.vsync.maxFreezeMs ?? '?'} ms) · frame p99 ${x.frameMs.p99} ms · ` +
     `rollbacks ${x.rollback.framesPerS} frames/s (prof. ${x.rollback.avgDepth}) · gel ${x.net.stallPct ?? '?'} % · ` +
-    `délai ${x.net.inputDelay}f · avance ${x.net.avgAdv ?? '?'}f · retenues ${x.net.paceHoldsPerS ?? 0}/s · son ${x.audio.underruns} creux` +
-    (x.cost ? ` · boucle ${x.cost.loopMsPerS} ms/s (sauvegardes ${x.cost.snapsPerS}/s = ${x.cost.snapMsPerS} ms/s, rollbacks ${x.cost.rbMsPerS} ms/s)` : '') +
+    `délai ${x.net.inputDelay}f · avance ${x.net.avgAdv ?? '?'}f · retenues ${x.net.paceHoldsPerS ?? 0}/s · ` +
+    `son : silence ${x.audio.silencePct ?? '?'} %, étiré ${x.audio.stretchPct ?? 0} % (×${x.audio.stretchRatio ?? 1}), ${x.audio.underruns} creux` +
+    (x.cost ? ` · boucle ${x.cost.loopMsPerS} ms/s (sauvegardes ${x.cost.snapsPerS}/s = ${x.cost.snapMsPerS} ms/s, rollbacks ${x.cost.rbMsPerS} ms/s, son ${x.cost.stretchMsPerS ?? 0} ms/s)` : '') +
     (x.patch ? ` · variante ${JSON.stringify(x.patch)}` : '')
   );
 }

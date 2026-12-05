@@ -126,6 +126,7 @@ export class NetplayTelemetry {
       netInterruptions: Number(emu.netInterruptions || 0),
       avgLocalAdv: Number(emu.avgLocalAdv || 0),
       paceHoldFrames: Number(emu.paceHoldFrames || 0),
+      audioStretchPct: Number(emu.audioStretchPct || 0),
     };
   }
 
