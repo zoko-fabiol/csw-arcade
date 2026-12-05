@@ -454,6 +454,8 @@ test('Worker : /api/netplay-report valide, nettoie et écrit dans Analytics Engi
     rttMax: 410, jitter: 18, inputDelay: 3, rollbacks: 900, mispredictions: 1200, lossPct: 2.5,
     extFramesRecovered: 40, holeFillFrames: 0, stallMs: 300, desyncRequests: 0, avgFrameMs: 4.2,
     pathShareDc: 100, pathShareCf: 0, pathShareVps: 0, rollbackAborted: 2, checksumMismatches: 1,
+    engineVersion: '2026.12.05-p4', device: 'm', checksumsVerified: 118.6, timeSyncWaitFrames: 40, netInterruptions: -3,
+    avgLocalAdv: -2.345,
     uid: 'NE-DOIT-PAS-ETRE-STOCKE',
   };
   const res = await worker.fetch(new Request('https://example.workers.dev/api/netplay-report', {
@@ -468,7 +470,23 @@ test('Worker : /api/netplay-report valide, nettoie et écrit dans Analytics Engi
   assert.equal(p.doubles[2], 140);
   assert.equal(p.doubles[18], 2);
   assert.equal(p.doubles[19], 1);
+  // blob8 = colo, puis version du moteur, classe d'appareil et compteurs supplémentaires (bornés, entiers)
+  assert.equal(p.blobs.length, 11);
+  assert.equal(p.blobs[8], '2026.12.05-p4');
+  assert.equal(p.blobs[9], 'm');
+  assert.equal(p.blobs[10], 'csok=119;tsw=40;ni=0;adv=-2.3');
   assert.ok(!JSON.stringify(p).includes('NE-DOIT-PAS'));
+
+  // Ancien client (sans version) : blobs vides, compteurs à zéro
+  const old = { ...report, engineVersion: undefined, device: 'x<script>', checksumsVerified: undefined, avgLocalAdv: 'abc' };
+  await worker.fetch(new Request('https://example.workers.dev/api/netplay-report', {
+    method: 'POST', body: JSON.stringify(old),
+  }), env);
+  const p2 = env._aePoints[1];
+  assert.equal(p2.blobs[8], '');
+  assert.equal(p2.blobs[9], '');
+  assert.equal(p2.blobs[10], 'csok=0;tsw=40;ni=0;adv=0');
+  env._aePoints.length = 1;
 
   const bad = await worker.fetch(new Request('https://example.workers.dev/api/netplay-report', {
     method: 'POST', body: JSON.stringify({ v: 1, frames: 0 }),

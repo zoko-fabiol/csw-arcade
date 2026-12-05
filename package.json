@@ -13,7 +13,10 @@
     "build:hostinger": "node scripts/build-hostinger.cjs",
     "build:electron": "vite build && electron-builder --win",
     "sync:env": "node scripts/sync-env-vps.cjs",
-    "preview": "vite preview"
+    "preview": "vite preview",
+    "test:netplay": "node tests/netplay/run.mjs",
+    "test:netplay:quick": "node tests/netplay/run.mjs --quick",
+    "netplay:report": "node scripts/netplay-report.mjs"
   },
   "build": {
     "appId": "com.cswarcade.app",

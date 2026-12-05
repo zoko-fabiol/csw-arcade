@@ -16,6 +16,17 @@ function cleanCc(raw) {
   return /^[A-Z]{2}$/.test(s) ? s : '';
 }
 
+// Classe d'appareil grossière (« m » téléphone / tablette, « d » ordinateur) : rien d'identifiant
+function detectDeviceClass() {
+  try {
+    if (typeof navigator === 'undefined') return '';
+    if (typeof navigator.userAgentData?.mobile === 'boolean') return navigator.userAgentData.mobile ? 'm' : 'd';
+    return /Android|iPhone|iPad|iPod|Mobile/i.test(navigator.userAgent || '') ? 'm' : 'd';
+  } catch {
+    return '';
+  }
+}
+
 export class NetplayTelemetry {
   constructor({ countryCodeA = '', countryCodeB = '', isHost = false, transportMode = '' } = {}) {
     this.startedAt = Date.now();
@@ -107,6 +118,13 @@ export class NetplayTelemetry {
       avgFrameMs: Math.round(Number(emu.avgFrameMs || 0) * 10) / 10,
       rollbackAborted: Number(emu.rollbackAborted || 0),
       checksumMismatches: Number(emu.checksumMismatches || 0),
+      // Version du moteur (comparaison avant / après une modification) et classe d'appareil
+      engineVersion: String(emu.engineVersion || ''),
+      device: detectDeviceClass(),
+      checksumsVerified: Number(emu.checksumsVerified || 0),
+      timeSyncWaitFrames: Number(emu.timeSyncWaitFrames || 0),
+      netInterruptions: Number(emu.netInterruptions || 0),
+      avgLocalAdv: Number(emu.avgLocalAdv || 0),
     };
   }
 

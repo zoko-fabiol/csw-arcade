@@ -1,0 +1,20 @@
+<!DOCTYPE html>
+<html>
+<head><meta charset="utf-8"><title>Banc netplay : solo</title></head>
+<body style="margin:0;background:#000">
+<iframe id="emu" src="/app/stages/emu-frame.html" style="width:640px;height:480px;border:0" allow="autoplay"></iframe>
+<script>
+  // Un seul joueur : sert au SyncTest (déterminisme du cœur et du moteur de rollback).
+  const rom = new URLSearchParams(location.search).get('rom') || '2020bb';
+  const iframe = document.getElementById('emu');
+  iframe.addEventListener('load', async () => {
+    const blob = await (await fetch(`/roms/${rom}.zip`)).blob();
+    const file = new File([blob], `${rom}.zip`, { type: 'application/zip' });
+    iframe.contentWindow.postMessage({
+      type: 'BOOT_EMU', core: 'fbneo', isNetplay: false, playerIndex: 0,
+      gameName: rom, filename: `${rom}.zip`, fileBlob: file, volume: 80, muted: false,
+    }, location.origin);
+  });
+</script>
+</body>
+</html>

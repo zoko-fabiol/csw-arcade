@@ -1073,6 +1073,10 @@ export class RollbackP2PEngine {
       netCuts: Number(emuStats.netInterruptions || 0),
       rbCut: Number(emuStats.rollbackAborted || 0),
       csBad: Number(emuStats.checksumMismatches || 0),
+      // Sommes de contrôle vérifiées (invité : ~1/s ; hôte : 0, c'est l'invité qui compare) et version du moteur
+      csOk: Number(emuStats.checksumsVerified || 0),
+      avgAdv: Number(emuStats.avgLocalAdv || 0),
+      ver: String(emuStats.engineVersion || ''),
       rtt: Object.fromEntries(
         Object.entries(this.pathArbiter?.paths || {}).map(([k, p]) => [k, p.open ? (p.rttMs ?? '?') : 'x'])
       ),

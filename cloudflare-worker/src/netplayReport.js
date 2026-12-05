@@ -6,6 +6,11 @@
  * Correspondance Analytics Engine (pour les requêtes SQL) :
  *   index1  = paire de pays triée (ex. "CM-FR")
  *   blob1..8   = ccA, ccB, netType, routingMode, p2pState, mainPath, role, colo (datacenter Cloudflare)
+ *   blob9      = engineVersion (version du moteur netplay, vide avant 2026-12-05)
+ *   blob10     = device ("m" téléphone / tablette, "d" ordinateur)
+ *   blob11     = compteurs supplémentaires "csok=<sommes vérifiées>;tsw=<frames d'attente synchro>;ni=<coupures>;
+ *                adv=<avance moyenne en frames>"
+ *                (les 20 doubles d'Analytics Engine sont tous pris)
  *   double1..20 = durationS, frames, rttAvg, rttP95, rttMax, jitter, inputDelay, rollbacks, mispredictions,
  *                 lossPct, extFramesRecovered, holeFillFrames, stallMs, desyncRequests, avgFrameMs,
  *                 pathShareDc, pathShareCf, pathShareVps, rollbackAborted, checksumMismatches
@@ -38,6 +43,15 @@ const NUMBER_FIELDS = [
   ['checksumMismatches', 0, 100_000],
 ];
 
+// Compteurs rangés dans blob11 (clé courte, champ du rapport, bornes, décimales)
+const EXTRA_FIELDS = [
+  ['csok', 'checksumsVerified', 0, 1_000_000, 0],
+  ['tsw', 'timeSyncWaitFrames', 0, 10_000_000, 0],
+  ['ni', 'netInterruptions', 0, 100_000, 0],
+  // Avance moyenne de ce joueur sur l'autre (frames) : très positive = il attend l'autre / fait les rollbacks
+  ['adv', 'avgLocalAdv', -60, 60, 1],
+];
+
 function cleanString(v, max = 24) {
   return String(v ?? '')
     .replace(/[^a-zA-Z0-9_.-]/g, '')
@@ -59,6 +73,12 @@ export function sanitizeNetplayReport(raw) {
   out.ccB = out.ccB.toUpperCase().slice(0, 2);
   for (const [key, min, max] of NUMBER_FIELDS) out[key] = cleanNumber(raw[key], min, max);
   if (out.frames <= 0) return null;
+  out.engineVersion = cleanString(raw.engineVersion);
+  out.device = raw.device === 'm' || raw.device === 'd' ? raw.device : '';
+  out.extras = EXTRA_FIELDS.map(([short, key, min, max, dec]) => {
+    const f = 10 ** dec;
+    return `${short}=${Math.round(cleanNumber(raw[key], min, max) * f) / f}`;
+  }).join(';');
   return out;
 }
 
@@ -86,7 +106,7 @@ export async function handleNetplayReport(request, env, cors) {
   if (env.NETPLAY_AE && typeof env.NETPLAY_AE.writeDataPoint === 'function') {
     env.NETPLAY_AE.writeDataPoint({
       indexes: [pair],
-      blobs: [...STRING_FIELDS.map((k) => report[k]), colo],
+      blobs: [...STRING_FIELDS.map((k) => report[k]), colo, report.engineVersion, report.device, report.extras],
       doubles: NUMBER_FIELDS.map(([k]) => report[k]),
     });
   } else {

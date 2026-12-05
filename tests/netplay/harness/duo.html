@@ -1,0 +1,87 @@
+<!DOCTYPE html>
+<html>
+<head><meta charset="utf-8"><title>Banc netplay : 2 joueurs</title></head>
+<body style="margin:0;background:#000">
+<iframe id="emu" src="/app/stages/emu-frame.html" style="width:640px;height:480px;border:0" allow="autoplay"></iframe>
+<script>
+  // Un onglet par joueur. Ce harnais joue le rôle du parent (UnifiedStageModal) : synchro Frame 0, et un
+  // MessagePort branché sur le relais réseau simulé (SharedWorker) à la place du DataChannel / WebSocket.
+  const qs = new URLSearchParams(location.search);
+  const role = qs.get('role') === 'guest' ? 'guest' : 'host';
+  const rom = qs.get('rom') || '2020bb';
+  const ping = Number(qs.get('ping') || 30);
+  const iframe = document.getElementById('emu');
+  const C = (window.__ctl = { role, guestReady: false, emuReady: false, syncComplete: 0, resyncExports: 0, peerTimeout: false });
+  const sw = new SharedWorker('/__bench/relay-worker.js', { name: 'relay' });
+  sw.port.start();
+  const toIframe = (m, transfer) => iframe.contentWindow.postMessage(m, location.origin, transfer || []);
+  const sendCtl = (msg) => sw.port.postMessage({ kind: 'ctl', role, msg });
+  const ask = (kind, payload, replyKind) =>
+    new Promise((res) => {
+      const h = (e) => {
+        if (e.data?.kind !== replyKind) return;
+        sw.port.removeEventListener('message', h);
+        res(e.data);
+      };
+      sw.port.addEventListener('message', h);
+      sw.port.postMessage({ kind, ...payload });
+    });
+  window.__setRelayCfg = (cfg) => ask('cfg', { cfg }, 'cfg-ack');
+  window.__relayCounters = () => ask('counters', {}, 'counters');
+  sw.port.addEventListener('message', (e) => {
+    const m = e.data || {};
+    if (m.kind !== 'ctl') return;
+    const msg = m.msg || {};
+    if (msg.type === 'GUEST_READY' && role === 'host') {
+      C.guestReady = true;
+      if (C.emuReady) toIframe({ type: 'EXPORT_NETPLAY_SYNC', slot: 'frame0', force: false });
+    } else if (msg.type === 'FRAME0_STATE' && role === 'guest') {
+      toIframe({ type: 'LOAD_STATE', stateBase64: msg.stateBase64, syncFrame: msg.syncFrame, syncGen: msg.syncGen, isNetplaySync: true });
+    }
+  });
+  window.addEventListener('message', (e) => {
+    if (e.source !== iframe.contentWindow) return;
+    const d = e.data || {};
+    switch (d.type) {
+      case 'NETPLAY_GGPO_PACKET':
+        if (d.buffer) sw.port.postMessage({ kind: 'pkt', role, buf: d.buffer }, [d.buffer]);
+        break;
+      case 'NETPLAY_EMU_READY':
+        C.emuReady = true;
+        if (role === 'host' && C.guestReady) toIframe({ type: 'EXPORT_NETPLAY_SYNC', slot: 'frame0', force: false });
+        break;
+      case 'NETPLAY_GUEST_READY':
+        C.emuReady = true;
+        sendCtl({ type: 'GUEST_READY' });
+        break;
+      case 'STATE_EXPORTED':
+        if (d.slot === 'frame0' || d.slot === 'resync') {
+          if (d.slot === 'resync') C.resyncExports += 1;
+          sendCtl({ type: 'FRAME0_STATE', stateBase64: d.stateBase64, syncFrame: d.syncFrame, syncGen: d.syncGen });
+        }
+        break;
+      case 'NETPLAY_SYNC_COMPLETE':
+        C.syncComplete += 1;
+        break;
+      case 'NETPLAY_PEER_TIMEOUT':
+        C.peerTimeout = true;
+        break;
+      default:
+        break;
+    }
+  });
+  iframe.addEventListener('load', async () => {
+    const ch = new MessageChannel();
+    sw.port.postMessage({ kind: 'hello', role, port: ch.port1 }, [ch.port1]);
+    const blob = await (await fetch(`/roms/${rom}.zip`)).blob();
+    const file = new File([blob], `${rom}.zip`, { type: 'application/zip' });
+    toIframe({ type: 'ATTACH_NETPLAY_PORT' }, [ch.port2]);
+    toIframe({ type: 'SET_PEER_PING', pingMs: ping });
+    toIframe({
+      type: 'BOOT_EMU', core: 'fbneo', isNetplay: true, playerIndex: role === 'host' ? 0 : 1,
+      gameName: rom, filename: `${rom}.zip`, fileBlob: file, volume: 80, muted: false,
+    });
+  });
+</script>
+</body>
+</html>

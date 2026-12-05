@@ -951,6 +951,10 @@
     // =========================================================================
     // MOTEUR FIGHTCADE GGPO DÉTERMINISTE 100 % (60.00 FPS + 128-FRAME ROLLBACK + CHECKSUM 0xCB)
     // =========================================================================
+    // Version du moteur netplay, remontée dans les rapports de fin de match pour comparer avant / après.
+    // À changer à chaque modification du netplay (voir tests/netplay/README.md).
+    const CSW_NETPLAY_ENGINE_VERSION = '2026.12.05-p4';
+
     class CswGgpoEngine {
       constructor() {
         this.BUFFER_SIZE = 128;
@@ -1091,11 +1095,15 @@
         this.visibilityHooked = false;
         this.frameTimeAccumMs = 0;
         this.frameTimeSamples = 0;
+        // Avance moyenne sur le pair sur tout le match : (avance locale - avance du pair) / 2, comme smoothedRift
+        this.riftSum = 0;
+        this.riftSamples = 0;
         this.throttleCounter = 0;
         this.fpsCount = 0;
         this.lastFpsTimer = 0;
 
         this.stats = {
+          engineVersion: CSW_NETPLAY_ENGINE_VERSION,
           fps: 60,
           avgFrameMs: 0,
           smoothedRift: 0,
@@ -1120,6 +1128,8 @@
           rollbackAborted: 0,
           // Sommes de contrôle hôte ≠ invité, et fenêtre de la première divergence du match [dernière OK, première KO]
           checksumMismatches: 0,
+          // Sommes de contrôle hôte = invité effectivement comparées (côté invité) : prouve que la détection tourne
+          checksumsVerified: 0,
           lastSyncOkFrame: -1,
           firstDesyncFrame: -1,
         };
@@ -1955,7 +1965,10 @@
               } else {
                 this.desyncStreak = 0;
                 this.stats.syncStatus = '100%';
-                if (localHash && hostHash) this.stats.lastSyncOkFrame = f;
+                if (localHash && hostHash) {
+                  this.stats.lastSyncOkFrame = f;
+                  this.stats.checksumsVerified += 1;
+                }
               }
             }
           }
@@ -2649,6 +2662,8 @@
           this.stats.remoteAdvFrame = this.remoteFrameAdvancement;
           this.stats.inputDelayEngine = this.INPUT_DELAY;
           this.stats.peerAckSupport = this.peerSupportsAck ? 1 : 0;
+          // > 0 : ce joueur est en avance (il reçoit les inputs du pair en retard et fait les rollbacks)
+          this.stats.avgLocalAdv = this.riftSamples > 0 ? Math.round((this.riftSum / this.riftSamples) * 10) / 10 : 0;
           notifyParent('ROLLBACK_TELEMETRY', { stats: { ...this.stats } });
         }
       }
@@ -3107,6 +3122,10 @@
         this.smoothedLocalAdv = this.smoothedLocalAdv * 0.93 + rawLocalAdv * 0.07;
         this.smoothedRemoteAdv = this.smoothedRemoteAdv * 0.93 + rawRemoteAdv * 0.07;
         this.stats.smoothedRift = Math.round((this.smoothedLocalAdv - this.smoothedRemoteAdv) * 5) / 10;
+        if (peerFresh) {
+          this.riftSum += (rawLocalAdv - rawRemoteAdv) / 2;
+          this.riftSamples += 1;
+        }
 
         // 5A. Barrière de prédiction GGPO : ne JAMAIS avancer plus loin que ce que le rollback sait corriger.
         // Au-delà de MAX_ROLLBACK frames non confirmées, une mauvaise prédiction deviendrait définitive (désync : chaque
