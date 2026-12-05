@@ -1857,7 +1857,8 @@ export function UnifiedStageModal({
                   {' '}· mispred {p2pStats.diag.mispred} · ack {p2pStats.diag.ack}
                   {' '}· attente sync {p2pStats.diag.tsWait}f / horizon {p2pStats.diag.stallMs}ms · coupures {p2pStats.diag.netCuts}
                   {' '}· rb coupés {p2pStats.diag.rbCut ?? 0} · désync {p2pStats.diag.csBad ?? 0} · vérif {p2pStats.diag.csOk ?? 0}
-                  {' '}· avance moy. {p2pStats.diag.avgAdv ?? 0}f · moteur {p2pStats.diag.ver || '?'}
+                  {' '}· avance moy. {p2pStats.diag.avgAdv ?? 0}f · rythme {p2pStats.diag.paceRate ?? 0}% ({p2pStats.diag.paceHold ?? 0}f)
+                  {' '}· moteur {p2pStats.diag.ver || '?'}
                   {' '}· RTT dc {String(p2pStats.diag.rtt?.dc)}
                   {' '}/ salle {String(p2pStats.diag.rtt?.match)} / vps-ws {String(p2pStats.diag.rtt?.['vps-ws'])}
                   {p2pStats.transportMode === 'cloudflare' && (

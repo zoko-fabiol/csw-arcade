@@ -125,6 +125,7 @@ export class NetplayTelemetry {
       timeSyncWaitFrames: Number(emu.timeSyncWaitFrames || 0),
       netInterruptions: Number(emu.netInterruptions || 0),
       avgLocalAdv: Number(emu.avgLocalAdv || 0),
+      paceHoldFrames: Number(emu.paceHoldFrames || 0),
     };
   }
 

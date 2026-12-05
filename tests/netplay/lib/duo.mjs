@@ -19,6 +19,7 @@ function probe() {
   const R = (window.__benchR = {
     t0: performance.now(), f0: eng.currentFrame, vs: 0, d: {}, ticks: 0, frames: 0, rbFrames: 0, rbCount: 0,
     sleeps: 0, fMs: [], under: 0, leadSum: 0, leadN: 0, leadMin: 9, longVs: 0, maxVsGap: 0, inRb: false, rbMs: [],
+    zRun: 0, freezes: 0, maxFreeze: 0,
     s0: { ...eng.stats },
   });
   const origTick = eng.onMainLoopTick;
@@ -32,6 +33,22 @@ function probe() {
     R.frames += 1;
     R.fMs.push(dt);
     if (eng.isWasmAsyncifyBusy()) R.sleeps += 1;
+  };
+  // Coût des snapshots hors rollback (une par frame non confirmée) : une part cachée du coût d'une frame
+  R.snaps = 0;
+  R.snapMs = 0;
+  const origSnap = eng.captureSnapshot;
+  eng.captureSnapshot = function (...a) {
+    if (R.inRb) return origSnap.apply(this, a);
+    const t = performance.now();
+    try { return origSnap.apply(this, a); } finally { R.snaps += 1; R.snapMs += performance.now() - t; }
+  };
+  // Temps total passé dans la boucle du moteur par seconde (émulation + snapshots + rollbacks + réseau)
+  R.tickMs = 0;
+  const origTick2 = eng.onMainLoopTick;
+  eng.onMainLoopTick = function () {
+    const t = performance.now();
+    try { return origTick2.call(this); } finally { R.tickMs += performance.now() - t; }
   };
   const origRb = eng.executeRollback;
   eng.executeRollback = function (...a) {
@@ -54,6 +71,14 @@ function probe() {
     lastF = f;
     R.vs += 1;
     R.d[dd] = (R.d[dd] || 0) + 1;
+    // Gel visible = au moins 3 rafraîchissements d'affilée sans image nouvelle (≥ 50 ms) ; une frame retenue isolée
+    // (synchro du temps) n'en est pas un
+    if (dd === 0) R.zRun += 1;
+    else {
+      if (R.zRun >= 3) R.freezes += 1;
+      if (R.zRun > R.maxFreeze) R.maxFreeze = R.zRun;
+      R.zRun = 0;
+    }
     try {
       const actx = m.AL.currentCtx;
       const ac = actx.audioCtx.currentTime;
@@ -106,11 +131,15 @@ function collect() {
     framesAdvanced: eng.currentFrame - R.f0,
     fps: r1(R.frames / el),
     ticksPerS: Math.round(R.ticks / el),
-    vsync: { n: R.vs, okPct: r1(((R.d[1] || 0) / tot) * 100), repeat: R.d[0] || 0, skip: twoPlus, longGaps: R.longVs, maxGapMs: Math.round(R.maxVsGap) },
+    vsync: {
+      n: R.vs, okPct: r1(((R.d[1] || 0) / tot) * 100), repeat: R.d[0] || 0, skip: twoPlus, longGaps: R.longVs, maxGapMs: Math.round(R.maxVsGap),
+      freezesPerMin: r1((R.freezes / el) * 60), maxFreezeMs: Math.round(R.maxFreeze * 16.7),
+    },
     frameMs: { p50: q(R.fMs, 0.5), p95: q(R.fMs, 0.95), p99: q(R.fMs, 0.99) },
+    cost: { snapsPerS: r1(R.snaps / el), snapMsPerS: r1(R.snapMs / el), loopMsPerS: Math.round(R.tickMs / el), rbMsPerS: Math.round(R.rbMs.reduce((a, b) => a + b, 0) / el) },
     audio: { underruns: R.under, leadAvgMs: Math.round((R.leadSum / Math.max(1, R.leadN)) * 1000), leadMinMs: Math.round(R.leadMin * 1000), asyncSleepPct: r1((R.sleeps / Math.max(1, R.frames)) * 100) },
     rollback: { count: R.rbCount, frames: R.rbFrames, framesPerS: r1(R.rbFrames / el), avgDepth: r1(R.rbFrames / Math.max(1, R.rbCount)), msP50: q(R.rbMs, 0.5), msP95: q(R.rbMs, 0.95), aborted: d('rollbackAborted') },
-    net: { stallMs: Math.round(d('stallMs')), stallPct: r1((d('stallMs') / (el * 1000)) * 100), timeSyncWaitFrames: d('timeSyncWaitFrames'), interruptions: d('netInterruptions'), inputDelay: eng.INPUT_DELAY, maxRollback: eng.MAX_ROLLBACK, pktLost: d('pktLost'), avgAdv: s.avgLocalAdv ?? null },
+    net: { stallMs: Math.round(d('stallMs')), stallPct: r1((d('stallMs') / (el * 1000)) * 100), timeSyncWaitFrames: d('timeSyncWaitFrames'), interruptions: d('netInterruptions'), inputDelay: eng.INPUT_DELAY, maxRollback: eng.MAX_ROLLBACK, pktLost: d('pktLost'), avgAdv: s.avgLocalAdv ?? null, paceHoldsPerS: r1(d('paceHoldFrames') / el), paceRatePct: s.paceRatePct ?? null },
     sync: {
       checksumMismatches: s.checksumMismatches || 0, checksumsVerified: s.checksumsVerified || 0, lastSyncOkFrame: s.lastSyncOkFrame,
       desyncRequests: s.desyncRequests || 0, frame: eng.currentFrame, resyncExports: ctl.resyncExports || 0, peerTimeout: Boolean(ctl.peerTimeout),

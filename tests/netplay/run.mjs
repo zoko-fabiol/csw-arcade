@@ -99,6 +99,10 @@ function checkDuo(p, r) {
   add(`frames rejouées/s ≤ ${maxRb}`, both((x) => x.rollback.framesPerS <= maxRb), false, fmt((x) => x.rollback.framesPerS));
   add(`gel ≤ ${maxStall} %`, both((x) => x.net.stallPct <= maxStall), false, fmt((x) => `${x.net.stallPct} %`));
   add(`rafraîchissements sans saccade ≥ ${minVs} %`, both((x) => x.vsync.okPct >= minVs), false, fmt((x) => `${x.vsync.okPct} %`));
+  if (p.maxAbsAdv) {
+    // Régulateur de rythme : l'appareil rapide ne doit pas s'éloigner de plus de quelques frames du lent
+    add(`avance moyenne ≤ ${p.maxAbsAdv} frames`, both((x) => Math.abs(x.net.avgAdv ?? 0) <= p.maxAbsAdv), false, fmt((x) => `${x.net.avgAdv}f`));
+  }
   return out;
 }
 
@@ -121,9 +125,10 @@ const BUSY_WARN_PCT = 25;
 
 function summaryLine(x) {
   return (
-    `${x.fps} img/s · ${x.vsync.okPct} % sans saccade · frame p99 ${x.frameMs.p99} ms · ` +
+    `${x.fps} img/s · ${x.vsync.okPct} % sans saccade · gels visibles ${x.vsync.freezesPerMin ?? '?'}/min (max ${x.vsync.maxFreezeMs ?? '?'} ms) · frame p99 ${x.frameMs.p99} ms · ` +
     `rollbacks ${x.rollback.framesPerS} frames/s (prof. ${x.rollback.avgDepth}) · gel ${x.net.stallPct ?? '?'} % · ` +
-    `délai ${x.net.inputDelay}f · avance ${x.net.avgAdv ?? '?'}f · son ${x.audio.underruns} creux` +
+    `délai ${x.net.inputDelay}f · avance ${x.net.avgAdv ?? '?'}f · retenues ${x.net.paceHoldsPerS ?? 0}/s · son ${x.audio.underruns} creux` +
+    (x.cost ? ` · boucle ${x.cost.loopMsPerS} ms/s (sauvegardes ${x.cost.snapsPerS}/s = ${x.cost.snapMsPerS} ms/s, rollbacks ${x.cost.rbMsPerS} ms/s)` : '') +
     (x.patch ? ` · variante ${JSON.stringify(x.patch)}` : '')
   );
 }
@@ -205,6 +210,7 @@ if (args.compare) {
     const metrics = [
       ['img/s', (x) => x.fps, 1],
       ['sans saccade %', (x) => x.vsync.okPct, 1],
+      ['gels/min', (x) => x.vsync.freezesPerMin ?? 0, -1],
       ['frame p99 ms', (x) => x.frameMs.p99, -1],
       ['rejouées/s', (x) => x.rollback.framesPerS, -1],
       ['gel %', (x) => x.net.stallPct ?? Math.round((x.net.stallMs / (x.sec * 10)) * 10) / 10, -1],

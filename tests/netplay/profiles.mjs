@@ -10,6 +10,7 @@
 //   maxRbPerS     frames rejouées par seconde (les robots changent de touche toutes les 50 à 300 ms)
 //   maxStallPct   part du match figée en attente du pair
 //   minVsyncOk    part des rafraîchissements d'écran avec exactement une image nouvelle
+//   maxAbsAdv     avance moyenne maximale d'un joueur sur l'autre (régulateur de rythme, profils téléphone)
 export const PROFILES = {
   lan: {
     label: 'Réseau local (10 ms)',
@@ -62,7 +63,14 @@ export const PROFILES = {
     label: 'Téléphone lent (processeur ÷ 3) ↔ PC en 4G, coupures de 200 ms',
     net: { owd: 50, jitter: 15, ordered: false, spikeEveryMs: 7000, spikeMs: 200 },
     cpuGuest: 3,
-    minFps: 44, maxRbPerS: 50, maxStallPct: 13, minVsyncOk: 78,
+    minFps: 44, maxRbPerS: 30, maxStallPct: 5, minVsyncOk: 78, maxAbsAdv: 4,
+  },
+  'telephone-sature': {
+    label: 'Téléphone saturé (processeur ÷ 4) ↔ PC en 4G',
+    net: { owd: 50, jitter: 15, ordered: false },
+    cpuGuest: 4,
+    // Avec le régulateur (p5) : avance du PC ≈ 3 f, PC figé ≈ 2 % ; sans : ≈ 8 f et 23-25 % (variantes/sans-regulateur.js)
+    minFps: 40, maxRbPerS: 30, maxStallPct: 4, minVsyncOk: 70, maxAbsAdv: 4,
   },
   'onglet-masque': {
     label: 'Onglet de l’invité masqué 6 s en plein match (réseau local)',
@@ -74,7 +82,7 @@ export const PROFILES = {
 
 export const SETS = {
   // Avant un push qui touche au netplay : ≈ 6 min
-  quick: { durS: 30, profiles: ['lan', '4g', 'cameroun-mobile', 'vps-douala', 'telephone-4g'] },
+  quick: { durS: 30, profiles: ['lan', '4g', 'cameroun-mobile', 'vps-douala', 'telephone-sature'] },
   // Avant une version : ≈ 15 min
   full: { durS: 45, profiles: Object.keys(PROFILES) },
   // Match de 5 minutes par profil : ≈ 1 h

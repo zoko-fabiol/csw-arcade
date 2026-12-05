@@ -1076,6 +1076,9 @@ export class RollbackP2PEngine {
       // Sommes de contrôle vérifiées (invité : ~1/s ; hôte : 0, c'est l'invité qui compare) et version du moteur
       csOk: Number(emuStats.checksumsVerified || 0),
       avgAdv: Number(emuStats.avgLocalAdv || 0),
+      // Régulateur de rythme face à un pair plus lent : frames retenues et part retenue en ce moment (%)
+      paceHold: Number(emuStats.paceHoldFrames || 0),
+      paceRate: Number(emuStats.paceRatePct || 0),
       ver: String(emuStats.engineVersion || ''),
       rtt: Object.fromEntries(
         Object.entries(this.pathArbiter?.paths || {}).map(([k, p]) => [k, p.open ? (p.rttMs ?? '?') : 'x'])

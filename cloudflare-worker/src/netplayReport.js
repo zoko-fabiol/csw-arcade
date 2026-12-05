@@ -9,7 +9,7 @@
  *   blob9      = engineVersion (version du moteur netplay, vide avant 2026-12-05)
  *   blob10     = device ("m" téléphone / tablette, "d" ordinateur)
  *   blob11     = compteurs supplémentaires "csok=<sommes vérifiées>;tsw=<frames d'attente synchro>;ni=<coupures>;
- *                adv=<avance moyenne en frames>"
+ *                adv=<avance moyenne en frames>;ph=<frames retenues par le régulateur de rythme>"
  *                (les 20 doubles d'Analytics Engine sont tous pris)
  *   double1..20 = durationS, frames, rttAvg, rttP95, rttMax, jitter, inputDelay, rollbacks, mispredictions,
  *                 lossPct, extFramesRecovered, holeFillFrames, stallMs, desyncRequests, avgFrameMs,
@@ -50,6 +50,8 @@ const EXTRA_FIELDS = [
   ['ni', 'netInterruptions', 0, 100_000, 0],
   // Avance moyenne de ce joueur sur l'autre (frames) : très positive = il attend l'autre / fait les rollbacks
   ['adv', 'avgLocalAdv', -60, 60, 1],
+  // Frames retenues par le régulateur de rythme (pair plus lent, moteur ≥ p5)
+  ['ph', 'paceHoldFrames', 0, 10_000_000, 0],
 ];
 
 function cleanString(v, max = 24) {

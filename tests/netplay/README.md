@@ -66,7 +66,11 @@ l'occupation du processeur et prévient au-delà de 25 %. La justesse, elle, res
 ## Profils
 
 Ils sont décrits dans `profiles.mjs`. « vps-douala » correspond à deux joueurs à Douala qui passent par le VPS en Europe (environ 320 ms de ping).
-« telephone-4g » ralentit le processeur de l'invité d'un facteur 3, comme un téléphone de milieu de gamme.
+« telephone-4g » ralentit le processeur de l'invité d'un facteur 3, comme un téléphone de milieu de gamme. « telephone-sature »
+le ralentit d'un facteur 4 (35 à 45 images/s selon la machine) : c'est le profil qui vérifie le régulateur de rythme. La ligne
+de résumé de chaque joueur affiche « gels visibles » (au moins 50 ms sans image nouvelle), « avance », « retenues » (frames
+retenues par seconde par le régulateur) et « boucle » : le temps de calcul du moteur par seconde, dont les sauvegardes d'état et
+les rollbacks. Un joueur à ~800 ms/s est saturé.
 
 ## Quand le moteur change
 
@@ -86,7 +90,8 @@ Ils sont décrits dans `profiles.mjs`. « vps-douala » correspond à deux joueu
 - `lib/chromium.mjs` : trouve et lance Chromium.
 - `harness/duo.html` : la page d'un joueur. Elle joue le rôle de la fenêtre parente (synchro Frame 0, MessagePort vers le relais).
 - `harness/relay-worker.js` : le réseau simulé.
-- `variantes/` : des variantes du moteur à essayer avec `--patch`, avec leurs résultats.
+- `variantes/` : des variantes du moteur à essayer avec `--patch`, avec leurs résultats. Par exemple,
+  `sans-regulateur.js` coupe le régulateur de rythme pour mesurer ce qu'il apporte.
 
 ## Pièges connus
 

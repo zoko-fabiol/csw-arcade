@@ -455,7 +455,7 @@ test('Worker : /api/netplay-report valide, nettoie et écrit dans Analytics Engi
     extFramesRecovered: 40, holeFillFrames: 0, stallMs: 300, desyncRequests: 0, avgFrameMs: 4.2,
     pathShareDc: 100, pathShareCf: 0, pathShareVps: 0, rollbackAborted: 2, checksumMismatches: 1,
     engineVersion: '2026.12.05-p4', device: 'm', checksumsVerified: 118.6, timeSyncWaitFrames: 40, netInterruptions: -3,
-    avgLocalAdv: -2.345,
+    avgLocalAdv: -2.345, paceHoldFrames: 1234,
     uid: 'NE-DOIT-PAS-ETRE-STOCKE',
   };
   const res = await worker.fetch(new Request('https://example.workers.dev/api/netplay-report', {
@@ -474,7 +474,7 @@ test('Worker : /api/netplay-report valide, nettoie et écrit dans Analytics Engi
   assert.equal(p.blobs.length, 11);
   assert.equal(p.blobs[8], '2026.12.05-p4');
   assert.equal(p.blobs[9], 'm');
-  assert.equal(p.blobs[10], 'csok=119;tsw=40;ni=0;adv=-2.3');
+  assert.equal(p.blobs[10], 'csok=119;tsw=40;ni=0;adv=-2.3;ph=1234');
   assert.ok(!JSON.stringify(p).includes('NE-DOIT-PAS'));
 
   // Ancien client (sans version) : blobs vides, compteurs à zéro
@@ -485,7 +485,7 @@ test('Worker : /api/netplay-report valide, nettoie et écrit dans Analytics Engi
   const p2 = env._aePoints[1];
   assert.equal(p2.blobs[8], '');
   assert.equal(p2.blobs[9], '');
-  assert.equal(p2.blobs[10], 'csok=0;tsw=40;ni=0;adv=0');
+  assert.equal(p2.blobs[10], 'csok=0;tsw=40;ni=0;adv=0;ph=1234');
   env._aePoints.length = 1;
 
   const bad = await worker.fetch(new Request('https://example.workers.dev/api/netplay-report', {

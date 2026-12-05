@@ -953,7 +953,7 @@
     // =========================================================================
     // Version du moteur netplay, remontée dans les rapports de fin de match pour comparer avant / après.
     // À changer à chaque modification du netplay (voir tests/netplay/README.md).
-    const CSW_NETPLAY_ENGINE_VERSION = '2026.12.05-p4';
+    const CSW_NETPLAY_ENGINE_VERSION = '2026.12.05-p5';
 
     class CswGgpoEngine {
       constructor() {
@@ -998,6 +998,25 @@
         this.tsNextCheckFrame = 0;
         this.tsWaitDebt = 0;
         this.tsWaitTick = 0;
+
+        // Rythme d'un pair durablement plus lent (téléphone qui ne tient pas 60 images/s). La synchro GGPO ci-dessus
+        // ne peut retenir qu'environ 8 frames/s : face à un pair à 50 images/s, on prenait ~5 frames d'avance, on faisait
+        // tous les rollbacks et on se figeait contre l'horizon. Régulateur proportionnel-intégral sur l'avance moyenne :
+        // le terme intégral apprend la part de frames à retenir (ex. 1 sur 6 face à 50 images/s), le terme proportionnel
+        // amortit. Retenues réparties (une frame sur deux au plus) au lieu de gels groupés. Mis à jour seulement sur des
+        // mesures fraîches : pendant une coupure, l'avance gonfle des deux côtés et ferait attendre les deux joueurs.
+        // Cible de 2 frames d'avance, pas 0 : le joueur rapide garde un peu d'avance et fait l'essentiel des rollbacks,
+        // le téléphone saturé en fait peu (banc : à 0,75 frame, le téléphone rejouait 2 à 3 fois plus et tombait à
+        // 45 images/s). Sous 2 frames, c'est la synchro GGPO habituelle qui agit : rien ne change entre appareils égaux.
+        this.paceEnabled = true;
+        this.PACE_TARGET_RIFT = 2.0; // avance tolérée (frames) avant de retenir
+        this.PACE_KI = 0.0004; // gain intégral, par mesure fraîche
+        this.PACE_KP = 0.03; // gain proportionnel (au-dessus de la cible seulement)
+        this.PACE_MAX_RATE = 0.5; // au plus une frame sur deux retenue (suit un pair jusqu'à 30 images/s)
+        this.paceRift = 0;
+        this.paceRate = 0;
+        this.paceOut = 0;
+        this.paceAcc = 0;
 
         // Coupure réseau façon GGPO : au-delà de 750 ms de gel on l'affiche (« connexion instable »), au-delà de
         // 15 s l'adversaire est considéré comme déconnecté (même délai de grâce que le serveur VPS pour une reconnexion).
@@ -1123,6 +1142,9 @@
           stallMs: 0,
           desyncRequests: 0,
           timeSyncWaitFrames: 0,
+          // Dont frames retenues par le régulateur de rythme (pair plus lent), et part de frames retenues en ce moment (%)
+          paceHoldFrames: 0,
+          paceRatePct: 0,
           netInterruptions: 0,
           // Rollbacks dont la resimulation a dû s'arrêter avant la frame courante (émulateur occupé) = désync certaine
           rollbackAborted: 0,
@@ -1414,6 +1436,10 @@
         this.tsWaitDebt = 0;
         this.tsWaitTick = 0;
         this.tsNextCheckFrame = cleanFrame + this.TS_WINDOW;
+        this.paceRift = 0;
+        this.paceRate = 0;
+        this.paceOut = 0;
+        this.paceAcc = 0;
         this.peerTimeoutNotified = false;
         this.setNetWaitOverlay(false);
         this.stats.currentFrame = cleanFrame;
@@ -1673,6 +1699,19 @@
         const sleepFrames = Math.round((local - remote) / 2);
         if (sleepFrames < this.TS_MIN_FRAME_ADVANTAGE) return 0;
         return Math.min(sleepFrames, this.TS_MAX_FRAME_ADVANTAGE);
+      }
+
+      // Régulateur de rythme (voir le constructeur). Appelé à chaque frame où le pair est actif.
+      updatePacing(localAdv, remoteAdv, sincePktFrames) {
+        if (!this.paceEnabled || this.tsSamples < this.TS_WINDOW) return;
+        if (sincePktFrames <= 1) {
+          const raw = Math.max(-6, Math.min(6, (localAdv - remoteAdv) / 2));
+          this.paceRift = this.paceRift * 0.95 + raw * 0.05;
+          const err = this.paceRift - this.PACE_TARGET_RIFT;
+          this.paceRate = Math.max(0, Math.min(this.PACE_MAX_RATE, this.paceRate + this.PACE_KI * err));
+          this.paceOut = Math.max(0, Math.min(this.PACE_MAX_RATE, this.paceRate + this.PACE_KP * Math.max(0, err)));
+        }
+        this.paceAcc = Math.min(2, this.paceAcc + this.paceOut);
       }
 
       // Bandeau « connexion instable » dans l'écran de jeu + coupure du son pendant le gel (pas de bourdonnement)
@@ -2664,6 +2703,7 @@
           this.stats.peerAckSupport = this.peerSupportsAck ? 1 : 0;
           // > 0 : ce joueur est en avance (il reçoit les inputs du pair en retard et fait les rollbacks)
           this.stats.avgLocalAdv = this.riftSamples > 0 ? Math.round((this.riftSum / this.riftSamples) * 10) / 10 : 0;
+          this.stats.paceRatePct = Math.round(this.paceOut * 1000) / 10;
           notifyParent('ROLLBACK_TELEMETRY', { stats: { ...this.stats } });
         }
       }
@@ -3158,6 +3198,7 @@
         // 5B. Time-sync GGPO : enregistrer l'avantage de cette frame et, au plus une fois par intervalle, décider si on attend.
         if (peerFresh) {
           this.recordTimeSync(rawLocalAdv, rawRemoteAdv);
+          this.updatePacing(rawLocalAdv, rawRemoteAdv, sincePktFrames);
           if (this.tsWaitDebt === 0 && this.currentFrame >= this.tsNextCheckFrame) {
             const wait = this.recommendFrameWait();
             if (wait > 0) {
@@ -3166,6 +3207,14 @@
               this.tsNextCheckFrame = this.currentFrame + this.TS_RECOMMENDATION_INTERVAL;
             }
           }
+        }
+        // 5B bis. Pair durablement plus lent : une frame retenue chaque fois que le régulateur en a accumulé une.
+        // Retenue au 2e tick (une jouée, une retenue au plus) : suit un pair jusqu'à 30 images/s sans buter sur l'horizon.
+        if (this.tsWaitDebt === 0 && this.paceAcc >= 1) {
+          this.paceAcc -= 1;
+          this.tsWaitDebt = 1;
+          this.tsWaitTick = this.TS_HOLD_PERIOD - 2;
+          this.stats.paceHoldFrames += 1;
         }
         if (this.tsWaitDebt > 0) {
           // Attente étalée : 1 frame retenue tous les 3 ticks (2 jouées, 1 répétée) au lieu d'un gel d'un bloc
